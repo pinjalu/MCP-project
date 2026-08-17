@@ -1,0 +1,5 @@
+mcp>=1.26.0
+pydantic>=2.11.0
+
+[dev]
+pytest>=8.0.0

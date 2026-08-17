@@ -1,0 +1,9 @@
+Metadata-Version: 2.4
+Name: mcp-project
+Version: 0.1.0
+Summary: A multi-project MCP server
+Requires-Python: >=3.10
+Requires-Dist: mcp>=1.26.0
+Requires-Dist: pydantic>=2.11.0
+Provides-Extra: dev
+Requires-Dist: pytest>=8.0.0; extra == "dev"

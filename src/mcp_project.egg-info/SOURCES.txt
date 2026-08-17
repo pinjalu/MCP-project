@@ -1,0 +1,10 @@
+pyproject.toml
+src/mcp_project/__init__.py
+src/mcp_project/models.py
+src/mcp_project/registry.py
+src/mcp_project.egg-info/PKG-INFO
+src/mcp_project.egg-info/SOURCES.txt
+src/mcp_project.egg-info/dependency_links.txt
+src/mcp_project.egg-info/requires.txt
+src/mcp_project.egg-info/top_level.txt
+tests/test_registry.py

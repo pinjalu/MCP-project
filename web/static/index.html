@@ -1,0 +1,487 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MCP Project Chat</title>
+<style>
+  :root {
+    --bg: #f6f7f9;
+    --panel: #ffffff;
+    --text: #1c1e21;
+    --muted: #6b7280;
+    --border: #e5e7eb;
+    --accent: #4f46e5;
+    --accent-text: #ffffff;
+    --bubble-assistant: #f0f1f4;
+    --tool-bg: #eef2ff;
+    --tool-border: #c7d2fe;
+    --tool-text: #3730a3;
+    --error: #b91c1c;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #17181c;
+      --panel: #1f2126;
+      --text: #e6e7ea;
+      --muted: #9aa0aa;
+      --border: #33353b;
+      --accent: #818cf8;
+      --accent-text: #131317;
+      --bubble-assistant: #2a2c33;
+      --tool-bg: #24263a;
+      --tool-border: #3f4270;
+      --tool-text: #b4bcfa;
+      --error: #f87171;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  header {
+    padding: 14px 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+  }
+  header h1 {
+    font-size: 15px;
+    font-weight: 600;
+    margin: 0;
+  }
+  #status {
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  #status .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    background: #d1d5db;
+  }
+  #status.connected .dot { background: #22c55e; }
+  #status.error .dot { background: var(--error); }
+
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 24px 16px 8px;
+  }
+  #thread {
+    max-width: 760px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .row { display: flex; }
+  .row.user { justify-content: flex-end; }
+  .row.assistant { justify-content: flex-start; }
+
+  .bubble {
+    max-width: 78%;
+    padding: 10px 14px;
+    border-radius: 14px;
+    line-height: 1.5;
+    font-size: 14.5px;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+  }
+  .row.user .bubble {
+    background: var(--accent);
+    color: var(--accent-text);
+    border-bottom-right-radius: 4px;
+  }
+  .row.assistant .bubble {
+    background: var(--bubble-assistant);
+    color: var(--text);
+    border-bottom-left-radius: 4px;
+  }
+  .bubble code {
+    background: rgba(127,127,127,0.15);
+    padding: 1px 5px;
+    border-radius: 4px;
+    font-size: 13px;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  }
+  .bubble.rendered { white-space: normal; }
+  .bubble.rendered p { margin: 0 0 8px; }
+  .bubble.rendered p:last-child { margin-bottom: 0; }
+  .bubble.rendered ul, .bubble.rendered ol { margin: 0 0 8px; padding-left: 22px; }
+  .bubble.rendered li { margin: 2px 0; }
+  .bubble.rendered h1, .bubble.rendered h2, .bubble.rendered h3 { margin: 12px 0 6px; line-height: 1.3; }
+  .bubble.rendered h1:first-child, .bubble.rendered h2:first-child, .bubble.rendered h3:first-child { margin-top: 0; }
+  .bubble.rendered pre {
+    background: rgba(127,127,127,0.12);
+    padding: 8px 10px;
+    border-radius: 8px;
+    overflow-x: auto;
+    margin: 0 0 8px;
+  }
+  .bubble.rendered pre code {
+    background: none;
+    padding: 0;
+  }
+  .bubble.rendered a { color: inherit; text-decoration: underline; }
+
+  .tool-calls {
+    max-width: 78%;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+  }
+  .tool-call {
+    background: var(--tool-bg);
+    border: 1px solid var(--tool-border);
+    color: var(--tool-text);
+    border-radius: 10px;
+    padding: 6px 10px;
+    font-size: 12px;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+  }
+  .tool-call summary {
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .tool-call .name { font-weight: 600; }
+  .tool-call pre {
+    margin: 6px 0 0;
+    white-space: pre-wrap;
+    word-wrap: break-word;
+    max-height: 220px;
+    overflow-y: auto;
+    opacity: 0.9;
+  }
+
+  .typing {
+    color: var(--muted);
+    font-size: 13px;
+    padding: 4px 2px;
+  }
+  .typing .dots span {
+    display: inline-block;
+    width: 5px; height: 5px;
+    margin-left: 2px;
+    border-radius: 50%;
+    background: var(--muted);
+    animation: blink 1.2s infinite;
+  }
+  .typing .dots span:nth-child(2) { animation-delay: 0.2s; }
+  .typing .dots span:nth-child(3) { animation-delay: 0.4s; }
+  @keyframes blink { 0%, 80%, 100% { opacity: 0.2; } 40% { opacity: 1; } }
+
+  footer {
+    border-top: 1px solid var(--border);
+    background: var(--panel);
+    padding: 14px 16px 18px;
+  }
+  #composer {
+    max-width: 760px;
+    margin: 0 auto;
+    display: flex;
+    gap: 10px;
+    align-items: flex-end;
+  }
+  #composer textarea {
+    flex: 1;
+    resize: none;
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 10px 12px;
+    font-size: 14.5px;
+    font-family: inherit;
+    background: var(--bg);
+    color: var(--text);
+    max-height: 140px;
+    line-height: 1.4;
+  }
+  #composer textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+  #composer button {
+    background: var(--accent);
+    color: var(--accent-text);
+    border: none;
+    border-radius: 10px;
+    padding: 10px 18px;
+    font-size: 14px;
+    font-weight: 600;
+    cursor: pointer;
+    height: 40px;
+  }
+  #composer button:disabled { opacity: 0.5; cursor: default; }
+  .hint {
+    max-width: 760px;
+    margin: 8px auto 0;
+    font-size: 11.5px;
+    color: var(--muted);
+  }
+  .error-banner {
+    max-width: 760px;
+    margin: 0 auto 10px;
+    background: color-mix(in srgb, var(--error) 12%, transparent);
+    border: 1px solid var(--error);
+    color: var(--error);
+    padding: 8px 12px;
+    border-radius: 10px;
+    font-size: 13px;
+  }
+</style>
+</head>
+<body>
+  <header>
+    <h1>MCP Project Chat</h1>
+    <div id="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+  </header>
+
+  <main><div id="thread"></div></main>
+
+  <footer>
+    <div id="composer">
+      <textarea id="input" rows="1" placeholder="Ask about a registered project… (Shift+Enter for newline)"></textarea>
+      <button id="send">Send</button>
+    </div>
+    <div class="hint">Runs entirely on your machine: this page talks to a local FastAPI server, which talks to your local Ollama and the MCP server.</div>
+  </footer>
+
+<script>
+const thread = document.getElementById('thread');
+const input = document.getElementById('input');
+const sendBtn = document.getElementById('send');
+const statusEl = document.getElementById('status');
+const statusText = document.getElementById('status-text');
+
+let sessionId = localStorage.getItem('mcp_chat_session_id') || null;
+let busy = false;
+
+function scrollToBottom() {
+  window.scrollTo(0, document.body.scrollHeight);
+}
+
+function addUserBubble(text) {
+  const row = document.createElement('div');
+  row.className = 'row user';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble';
+  bubble.textContent = text;
+  row.appendChild(bubble);
+  thread.appendChild(row);
+  scrollToBottom();
+}
+
+function addToolCalls(events) {
+  if (!events || !events.length) return;
+  const wrap = document.createElement('div');
+  wrap.className = 'row assistant';
+  const container = document.createElement('div');
+  container.className = 'tool-calls';
+  events.forEach(ev => {
+    const details = document.createElement('details');
+    details.className = 'tool-call';
+    const summary = document.createElement('summary');
+    summary.innerHTML = `<span class="name">🔧 ${escapeHtml(ev.name)}</span><span>(${escapeHtml(JSON.stringify(ev.arguments))})</span>`;
+    const pre = document.createElement('pre');
+    pre.textContent = ev.result;
+    details.appendChild(summary);
+    details.appendChild(pre);
+    container.appendChild(details);
+  });
+  wrap.appendChild(container);
+  thread.appendChild(wrap);
+  scrollToBottom();
+}
+
+function addAssistantBubble(text) {
+  const row = document.createElement('div');
+  row.className = 'row assistant';
+  const bubble = document.createElement('div');
+  bubble.className = 'bubble rendered';
+  bubble.innerHTML = renderMarkdown(text);
+  row.appendChild(bubble);
+  thread.appendChild(row);
+  scrollToBottom();
+}
+
+// Renders a safe subset of markdown to HTML. The source text is HTML-escaped
+// FIRST, so any literal HTML in the model's reply (or in tool output it
+// echoes back) can never execute - only the specific tags inserted below
+// ever appear in the output. Links are restricted to http(s)/mailto to rule
+// out javascript: URIs.
+function renderMarkdown(raw) {
+  const escaped = escapeHtml(raw);
+
+  const codeBlocks = [];
+  let text = escaped.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push('<pre><code>' + code.replace(/\n$/, '') + '</code></pre>');
+    return ' CODEBLOCK' + idx + ' ';
+  });
+
+  text = text.replace(/`([^`\n]+)`/g, '<code>$1</code>');
+  text = text.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  text = text.replace(/(?<!\*)\*([^*]+)\*(?!\*)/g, '<em>$1</em>');
+  text = text.replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+|mailto:[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+  text = text.replace(/^### (.*)$/gm, '<h3>$1</h3>');
+  text = text.replace(/^## (.*)$/gm, '<h2>$1</h2>');
+  text = text.replace(/^# (.*)$/gm, '<h1>$1</h1>');
+
+  const lines = text.split('\n');
+  const out = [];
+  let listType = null;
+  let paragraphBuf = [];
+
+  function flushParagraph() {
+    if (paragraphBuf.length) {
+      out.push('<p>' + paragraphBuf.join('<br>') + '</p>');
+      paragraphBuf = [];
+    }
+  }
+  function closeList() {
+    if (listType) { out.push('</' + listType + '>'); listType = null; }
+  }
+
+  for (const line of lines) {
+    const ulMatch = line.match(/^\s*[-*]\s+(.*)$/);
+    const olMatch = line.match(/^\s*\d+\.\s+(.*)$/);
+    const headerLike = /^<h[1-3]>/.test(line);
+
+    if (ulMatch) {
+      flushParagraph();
+      if (listType !== 'ul') { closeList(); out.push('<ul>'); listType = 'ul'; }
+      out.push('<li>' + ulMatch[1] + '</li>');
+    } else if (olMatch) {
+      flushParagraph();
+      if (listType !== 'ol') { closeList(); out.push('<ol>'); listType = 'ol'; }
+      out.push('<li>' + olMatch[1] + '</li>');
+    } else {
+      closeList();
+      if (headerLike) {
+        flushParagraph();
+        out.push(line);
+      } else if (line.trim() === '') {
+        flushParagraph();
+      } else {
+        paragraphBuf.push(line);
+      }
+    }
+  }
+  closeList();
+  flushParagraph();
+
+  let html = out.join('\n');
+  html = html.replace(/ CODEBLOCK(\d+) /g, (_, idx) => codeBlocks[parseInt(idx)]);
+  return html;
+}
+
+function addTyping() {
+  const row = document.createElement('div');
+  row.className = 'row assistant';
+  row.id = 'typing-row';
+  row.innerHTML = `<div class="typing">thinking<span class="dots"><span></span><span></span><span></span></span></div>`;
+  thread.appendChild(row);
+  scrollToBottom();
+  return row;
+}
+
+function addErrorBanner(text) {
+  const el = document.createElement('div');
+  el.className = 'error-banner';
+  el.textContent = text;
+  thread.appendChild(el);
+  scrollToBottom();
+}
+
+function escapeHtml(s) {
+  return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+}
+
+async function refreshStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const data = await res.json();
+    if (data.connected) {
+      statusEl.className = 'connected';
+      statusText.textContent = `${data.tool_count} tools · ${data.model}`;
+    } else {
+      statusEl.className = '';
+      statusText.textContent = 'connecting…';
+      setTimeout(refreshStatus, 1000);
+    }
+  } catch (e) {
+    statusEl.className = 'error';
+    statusText.textContent = 'server unreachable';
+    setTimeout(refreshStatus, 2000);
+  }
+}
+
+async function send() {
+  const text = input.value.trim();
+  if (!text || busy) return;
+
+  busy = true;
+  sendBtn.disabled = true;
+  input.value = '';
+  input.style.height = 'auto';
+  addUserBubble(text);
+  const typingRow = addTyping();
+
+  try {
+    const res = await fetch('/api/chat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ session_id: sessionId, message: text }),
+    });
+    typingRow.remove();
+
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      addErrorBanner(err.detail || 'Something went wrong.');
+      return;
+    }
+
+    const data = await res.json();
+    sessionId = data.session_id;
+    localStorage.setItem('mcp_chat_session_id', sessionId);
+
+    addToolCalls(data.tool_calls);
+    addAssistantBubble(data.reply || '(no reply)');
+  } catch (e) {
+    typingRow.remove();
+    addErrorBanner('Could not reach the local server: ' + e.message);
+  } finally {
+    busy = false;
+    sendBtn.disabled = false;
+    input.focus();
+  }
+}
+
+sendBtn.addEventListener('click', send);
+input.addEventListener('keydown', (e) => {
+  if (e.key === 'Enter' && !e.shiftKey) {
+    e.preventDefault();
+    send();
+  }
+});
+input.addEventListener('input', () => {
+  input.style.height = 'auto';
+  input.style.height = Math.min(input.scrollHeight, 140) + 'px';
+});
+
+refreshStatus();
+input.focus();
+</script>
+</body>
+</html>
