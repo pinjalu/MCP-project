@@ -1,5 +1,7 @@
 import pytest
 
+from mcp_project import registry as registry_module
+from mcp_project.git_clone import GitCloneError
 from mcp_project.registry import ProjectRegistry, ProjectRegistryError
 
 
@@ -93,3 +95,39 @@ def test_remove_unknown_id_raises():
     registry = ProjectRegistry()
     with pytest.raises(ProjectRegistryError):
         registry.remove("does-not-exist")
+
+
+def test_register_git_url_clones_and_uses_repo_name(tmp_path, monkeypatch):
+    clone_dir = tmp_path / "octocat-hello-world"
+    clone_dir.mkdir()
+    monkeypatch.setattr(registry_module, "ensure_local_clone", lambda url, **kwargs: clone_dir)
+
+    registry = ProjectRegistry()
+    project = registry.register("https://github.com/octocat/Hello-World")
+
+    assert project.path == str(clone_dir)
+    assert project.name == "Hello-World"
+    assert project.project_id == "hello-world"
+
+
+def test_register_git_url_propagates_clone_failure(monkeypatch):
+    def _raise(url, **kwargs):
+        raise GitCloneError("git clone failed: fatal: repository not found")
+
+    monkeypatch.setattr(registry_module, "ensure_local_clone", _raise)
+
+    registry = ProjectRegistry()
+    with pytest.raises(ProjectRegistryError, match="repository not found"):
+        registry.register("https://github.com/octocat/does-not-exist")
+
+
+def test_register_git_url_reuses_clone_on_second_call(tmp_path, monkeypatch):
+    clone_dir = tmp_path / "octocat-hello-world"
+    clone_dir.mkdir()
+    monkeypatch.setattr(registry_module, "ensure_local_clone", lambda url, **kwargs: clone_dir)
+
+    registry = ProjectRegistry()
+    registry.register("https://github.com/octocat/Hello-World")
+
+    with pytest.raises(ProjectRegistryError, match="already registered"):
+        registry.register("https://github.com/octocat/Hello-World")

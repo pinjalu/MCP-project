@@ -23,7 +23,9 @@ SYSTEM_PROMPT = (
     "projects: registering projects, searching code, inspecting git history, "
     "running tests, investigating bugs, investigating ML experiments (MLflow), "
     "and a unified cross-domain investigate() tool. If the user hasn't registered "
-    "a project yet, call register_project first with the path they give you. "
+    "a project yet, call register_project first with whatever they give you - a "
+    "local folder path or a GitHub/GitLab/Bitbucket repository URL both work "
+    "directly, a URL is cloned automatically before anything else runs. "
     "You can also send messages on Slack and Microsoft Teams: use "
     "send_slack_message/send_teams_message directly (target is a channel name "
     "like '#general', a 'Team/Channel' pair for Teams, or a person's name to "
@@ -31,6 +33,11 @@ SYSTEM_PROMPT = (
     "connected yet, call connect_slack_account or connect_teams_account, give "
     "the user the returned login link, and ask them to open it and approve "
     "access before retrying. "
+    "You also have direct GitHub tools (github_get_repo, github_read_file, "
+    "github_write_file, github_list_issues/create_issue/comment_on_issue, "
+    "github_list_pull_requests/create_pull_request/comment_on_pull_request) - "
+    "these talk to GitHub directly via 'owner/repo', no cloning needed, and "
+    "use the GitHub CLI's existing login. "
     "Prefer calling a tool over guessing whenever a tool could answer the question."
 )
 

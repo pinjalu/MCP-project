@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bug_service, code_search, file_reader, git_inspector, messaging_service, ml_service, symbols, test_service
+from . import bug_service, code_search, file_reader, git_inspector, github_connector, messaging_service, ml_service, symbols, test_service
 from .bug_models import BugInvestigationStore
 from .connector_store import ConnectorStore
 from .detectors import build_profile
@@ -52,7 +52,13 @@ def create_server(
 
     @mcp.tool()
     def register_project(path: str, project_id: str | None = None) -> dict:
-        """Register a project folder so it can be referenced by its project_id in later tool calls."""
+        """Register a project so it can be referenced by its project_id in later
+        tool calls. `path` is either a local folder path, or an https:// git
+        repository URL (GitHub, GitLab, Bitbucket, or self-hosted) - a URL is
+        cloned into a local cache first, then treated identically to a local
+        folder by every other tool. Re-registering the same URL later reuses
+        the existing clone and pulls the latest changes rather than
+        re-cloning from scratch."""
         project = registry.register(path, project_id=project_id)
         return project.model_dump(mode="json")
 
@@ -562,6 +568,78 @@ def create_server(
         Patel') for a 1:1 chat. Requires a connected Teams account - call
         connect_teams_account first if not yet connected."""
         return messaging_service.send_teams(connector_store, target, text)
+
+    # --- GitHub (repos, files/commits, issues, pull requests) ---
+    # Uses the GitHub CLI's own login (gh auth login) - no separate OAuth
+    # flow like Slack/Teams, since gh already handles authentication.
+
+    @mcp.tool()
+    def github_get_repo(owner_repo: str) -> dict:
+        """Get metadata for a GitHub repository (default_branch, description,
+        stars, open issue count, ...). owner_repo is 'owner/repo' or a full
+        github.com URL."""
+        return github_connector.get_repo(owner_repo)
+
+    @mcp.tool()
+    def github_list_repos(owner: str, max_results: int = 30) -> dict:
+        """List a GitHub user's public repositories, most recently updated first."""
+        if not 1 <= max_results <= github_connector.MAX_LIST_RESULTS:
+            raise ValueError(f"max_results must be between 1 and {github_connector.MAX_LIST_RESULTS}")
+        return {"repos": github_connector.list_repos(owner, max_results=max_results)}
+
+    @mcp.tool()
+    def github_read_file(owner_repo: str, path: str, ref: str | None = None) -> dict:
+        """Read a single file's contents directly from a GitHub repository (no
+        local clone needed). ref is a branch/tag/commit SHA; omit for the
+        default branch."""
+        return github_connector.read_file(owner_repo, path, ref=ref)
+
+    @mcp.tool()
+    def github_write_file(owner_repo: str, path: str, content: str, commit_message: str, branch: str | None = None) -> dict:
+        """Create or update a single file directly on GitHub as a real commit
+        (creates the file if it doesn't exist yet at this path/branch, updates
+        it otherwise). branch defaults to the repository's default branch."""
+        return github_connector.write_file(owner_repo, path, content, commit_message, branch=branch)
+
+    @mcp.tool()
+    def github_list_issues(owner_repo: str, state: str = "open", max_results: int = 30) -> dict:
+        """List a GitHub repository's issues (state: 'open', 'closed', or 'all'). Excludes pull requests."""
+        if not 1 <= max_results <= github_connector.MAX_LIST_RESULTS:
+            raise ValueError(f"max_results must be between 1 and {github_connector.MAX_LIST_RESULTS}")
+        return {"issues": github_connector.list_issues(owner_repo, state=state, max_results=max_results)}
+
+    @mcp.tool()
+    def github_create_issue(owner_repo: str, title: str, body: str = "") -> dict:
+        """Create a new issue on a GitHub repository."""
+        return github_connector.create_issue(owner_repo, title, body=body)
+
+    @mcp.tool()
+    def github_comment_on_issue(owner_repo: str, issue_number: int, body: str) -> dict:
+        """Post a comment on an existing GitHub issue."""
+        return github_connector.comment_on_issue(owner_repo, issue_number, body)
+
+    @mcp.tool()
+    def github_list_pull_requests(owner_repo: str, state: str = "open", max_results: int = 30) -> dict:
+        """List a GitHub repository's pull requests (state: 'open', 'closed', or 'all')."""
+        if not 1 <= max_results <= github_connector.MAX_LIST_RESULTS:
+            raise ValueError(f"max_results must be between 1 and {github_connector.MAX_LIST_RESULTS}")
+        return {"pull_requests": github_connector.list_pull_requests(owner_repo, state=state, max_results=max_results)}
+
+    @mcp.tool()
+    def github_get_pull_request(owner_repo: str, pr_number: int) -> dict:
+        """Get a single pull request's details, including the list of files it changes."""
+        return github_connector.get_pull_request(owner_repo, pr_number)
+
+    @mcp.tool()
+    def github_create_pull_request(owner_repo: str, title: str, head: str, base: str, body: str = "") -> dict:
+        """Open a new pull request. head is the branch with the changes,
+        base is the branch to merge into (e.g. 'main')."""
+        return github_connector.create_pull_request(owner_repo, title, head, base, body=body)
+
+    @mcp.tool()
+    def github_comment_on_pull_request(owner_repo: str, pr_number: int, body: str) -> dict:
+        """Post a comment on an existing GitHub pull request."""
+        return github_connector.comment_on_pull_request(owner_repo, pr_number, body)
 
     return mcp
 

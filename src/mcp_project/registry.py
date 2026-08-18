@@ -7,6 +7,7 @@ component that MCP tool functions delegate to.
 import re
 from pathlib import Path
 
+from .git_clone import GitCloneError, ensure_local_clone, is_git_url, repo_name_from_url
 from .models import Project
 
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
@@ -28,7 +29,15 @@ class ProjectRegistry:
         self._projects: dict[str, Project] = {}
 
     def register(self, path: str, project_id: str | None = None) -> Project:
-        resolved = Path(path).expanduser().resolve()
+        if is_git_url(path):
+            try:
+                resolved = ensure_local_clone(path)
+            except GitCloneError as e:
+                raise ProjectRegistryError(str(e)) from e
+            display_name = repo_name_from_url(path)
+        else:
+            resolved = Path(path).expanduser().resolve()
+            display_name = resolved.name
 
         if not resolved.exists():
             raise ProjectRegistryError(f"Path does not exist: {resolved}")
@@ -41,14 +50,14 @@ class ProjectRegistry:
                     f"Project already registered at this path as '{existing.project_id}'"
                 )
 
-        candidate_id = _slugify(project_id or resolved.name)
+        candidate_id = _slugify(project_id or display_name)
         unique_id = candidate_id
         suffix = 2
         while unique_id in self._projects:
             unique_id = f"{candidate_id}-{suffix}"
             suffix += 1
 
-        project = Project(project_id=unique_id, name=resolved.name, path=str(resolved))
+        project = Project(project_id=unique_id, name=display_name, path=str(resolved))
         self._projects[unique_id] = project
         return project
 
