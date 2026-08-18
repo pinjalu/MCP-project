@@ -36,6 +36,7 @@ class TestInvestigationResult(BaseModel):
     likely_cause: str | None = None
     evidence: list[Evidence] = Field(default_factory=list)
     confidence: str  # "high" | "medium" | "low"
+    classification: dict | None = None  # failure_classification.classify_failure()'s result, or None if not failed
 
 
 def score_confidence(

@@ -54,6 +54,61 @@ def python_venv_executable(root: Path) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
+def venv_has_pytest(root: Path) -> bool:
+    """Cheap filesystem check (no subprocess) for whether pytest is actually
+    installed in root/.venv - as opposed to the venv folder merely existing.
+
+    A venv can exist but be incomplete: pip install runs after venv creation,
+    so anything that interrupts it (timeout, disk full, killed process)
+    leaves a real .venv/ with no pytest in it. Without this check, that
+    half-built venv looks identical to a finished one and gets reused
+    forever, so every future run fails with 'No module named pytest'."""
+    bin_dir = "Scripts" if os.name == "nt" else "bin"
+    exe_name = "pytest.exe" if os.name == "nt" else "pytest"
+    return (python_venv_dir(root) / bin_dir / exe_name).is_file()
+
+
+def venv_has_pytest_cov(root: Path) -> bool:
+    """Same cheap-filesystem-check idea as venv_has_pytest, for the coverage
+    plugin. pytest-cov has no console script of its own (unlike pytest), so
+    this checks for its package directory in the venv's site-packages."""
+    site_packages = _venv_site_packages_dir(root)
+    return site_packages is not None and (site_packages / "pytest_cov").is_dir()
+
+
+def _venv_site_packages_dir(root: Path) -> Path | None:
+    venv_dir = python_venv_dir(root)
+    if os.name == "nt":
+        candidate = venv_dir / "Lib" / "site-packages"
+        return candidate if candidate.is_dir() else None
+    lib_dir = venv_dir / "lib"
+    if not lib_dir.is_dir():
+        return None
+    return next((c for entry in lib_dir.iterdir() if (c := entry / "site-packages").is_dir()), None)
+
+
+def ensure_pytest_cov(root: Path, timeout: int = INSTALL_TIMEOUT_SECONDS) -> dict:
+    """Deliberately SEPARATE from ensure_python_environment()/
+    resolve_python_interpreter() - coverage is opt-in and only requested by
+    the QA report path (test_project()), never by the plain run_test/
+    run_test_file/run_test_suite tools. Keeping it out of the main bootstrap
+    path means this addition carries zero regression risk to every test-
+    running tool that existed before it."""
+    venv_python = python_venv_executable(root)
+    if venv_python is None:
+        return {"attempted": False, "reason": "no .venv exists yet to install into"}
+    if venv_has_pytest_cov(root):
+        return {"attempted": False, "reason": "pytest-cov is already installed"}
+    try:
+        result = subprocess.run(
+            [str(venv_python), "-m", "pip", "install", "-q", "pytest-cov"],
+            cwd=str(root), capture_output=True, text=True, timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        return {"attempted": True, "success": False, "reason": "pytest-cov install timed out"}
+    return {"attempted": True, "success": result.returncode == 0}
+
+
 def find_python_dependency_file(root: Path) -> Path | None:
     requirements = root / "requirements.txt"
     if requirements.is_file() and requirements.read_text(encoding="utf-8", errors="replace").strip():
@@ -66,29 +121,36 @@ def find_python_dependency_file(root: Path) -> Path | None:
 
 def ensure_python_environment(root: Path, timeout: int = INSTALL_TIMEOUT_SECONDS) -> dict:
     """Create root/.venv and install the project's declared dependencies
-    into it, if a dependency file exists. Idempotent: if the venv already
-    exists, does nothing and returns immediately."""
-    existing = python_venv_executable(root)
-    if existing is not None:
-        return {"attempted": False, "reason": "A .venv already exists for this project - reused, not reinstalled."}
-
+    into it, if a dependency file exists. Idempotent on the thing that
+    actually matters - if the venv already exists AND has pytest installed,
+    does nothing and returns immediately. A venv that exists but is missing
+    pytest (e.g. a prior install was interrupted) is treated as unfinished
+    and installed into again, rather than reused as-is forever."""
     dependency_file = find_python_dependency_file(root)
     if dependency_file is None:
         return {"attempted": False, "reason": "No requirements.txt or pyproject.toml with declared dependencies found."}
 
-    try:
-        subprocess.run(
-            [sys.executable, "-m", "venv", str(python_venv_dir(root))],
-            cwd=str(root), capture_output=True, text=True, timeout=timeout, check=True,
-        )
-    except subprocess.CalledProcessError as e:
-        raise ProjectEnvironmentError(f"Could not create a virtual environment: {e.stderr}") from e
-    except subprocess.TimeoutExpired as e:
-        raise ProjectEnvironmentError("Timed out creating a virtual environment") from e
-
     venv_python = python_venv_executable(root)
+    if venv_python is not None and venv_has_pytest(root):
+        return {
+            "attempted": False,
+            "reason": "A .venv already exists for this project with pytest installed - reused, not reinstalled.",
+        }
+
     if venv_python is None:
-        raise ProjectEnvironmentError("Virtual environment creation appeared to succeed but no interpreter was found")
+        try:
+            subprocess.run(
+                [sys.executable, "-m", "venv", str(python_venv_dir(root))],
+                cwd=str(root), capture_output=True, text=True, timeout=timeout, check=True,
+            )
+        except subprocess.CalledProcessError as e:
+            raise ProjectEnvironmentError(f"Could not create a virtual environment: {e.stderr}") from e
+        except subprocess.TimeoutExpired as e:
+            raise ProjectEnvironmentError("Timed out creating a virtual environment") from e
+
+        venv_python = python_venv_executable(root)
+        if venv_python is None:
+            raise ProjectEnvironmentError("Virtual environment creation appeared to succeed but no interpreter was found")
 
     # A fresh venv only has what the dependency file lists - and many real
     # projects (confirmed while testing this against a real project) don't
@@ -123,14 +185,15 @@ def ensure_python_environment(root: Path, timeout: int = INSTALL_TIMEOUT_SECONDS
 def resolve_python_interpreter(root: Path) -> tuple[str, dict | None]:
     """Returns (interpreter_path, environment_setup_report). The report is
     None when nothing needed to happen (no dependency file, or a venv
-    already existed) - the common case for every test in this project's
-    own suite, which is why this stays fully backward compatible."""
+    already existed with pytest installed) - the common case for every test
+    in this project's own suite, which is why this stays fully backward
+    compatible."""
     existing = python_venv_executable(root)
-    if existing is not None:
+    if existing is not None and venv_has_pytest(root):
         return str(existing), None
 
     if find_python_dependency_file(root) is None:
-        return sys.executable, None
+        return str(existing) if existing is not None else sys.executable, None
 
     report = ensure_python_environment(root)
     venv_python = python_venv_executable(root)

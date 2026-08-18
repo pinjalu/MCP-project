@@ -55,15 +55,27 @@ class TestExecutionError(Exception):
     __test__ = False
 
 
-def run_pytest(root: Path, node_target: str | None, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> dict:
+def run_pytest(
+    root: Path, node_target: str | None, timeout: int = DEFAULT_TIMEOUT_SECONDS, measure_coverage: bool = False
+) -> dict:
     """Run pytest (used for both 'pytest' and 'unittest'-style Python tests -
     pytest can natively execute unittest.TestCase classes, so we don't need
-    a second Python execution path)."""
+    a second Python execution path).
+
+    measure_coverage is opt-in and best-effort: only requested by the QA
+    report path, never the plain run_test/run_test_file/run_test_suite
+    tools. If pytest-cov isn't installed, coverage is silently skipped
+    (reported as unavailable, not an error) rather than breaking the run."""
     python_exe, environment_setup = project_env.resolve_python_interpreter(root)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
         junit_path = Path(tmp_dir) / "junit.xml"
+        cov_xml_path = Path(tmp_dir) / "coverage.xml"
         cmd = [python_exe, "-m", "pytest", "-v", "--tb=short", f"--junitxml={junit_path}"]
+
+        coverage_requested = measure_coverage and project_env.venv_has_pytest_cov(root)
+        if coverage_requested:
+            cmd += [f"--cov={root}", f"--cov-report=xml:{cov_xml_path}"]
         if node_target:
             cmd.append(node_target)
 
@@ -73,15 +85,19 @@ def run_pytest(root: Path, node_target: str | None, timeout: int = DEFAULT_TIMEO
         result = _build_result(returncode, stdout, stderr, duration, timed_out, cases, totals)
         if environment_setup is not None:
             result["environment_setup"] = environment_setup
+        if measure_coverage:
+            result["coverage"] = _parse_coverage_xml(cov_xml_path) if coverage_requested and cov_xml_path.exists() else None
         return result
 
 
 def run_jest(
-    root: Path, test_file: str | None, test_name: str | None, timeout: int = DEFAULT_TIMEOUT_SECONDS
+    root: Path, test_file: str | None, test_name: str | None, timeout: int = DEFAULT_TIMEOUT_SECONDS, measure_coverage: bool = False
 ) -> dict:
     environment_setup = project_env.resolve_js_environment(root)
 
     cmd = ["npx", "--no-install", "jest", "--json", "--silent"]
+    if measure_coverage:
+        cmd += ["--coverage", "--coverageReporters=json-summary"]
     if test_file:
         cmd.append(test_file)
     if test_name:
@@ -92,7 +108,56 @@ def run_jest(
     result = _build_result(returncode, stdout, stderr, duration, timed_out, cases, totals)
     if environment_setup is not None:
         result["environment_setup"] = environment_setup
+    if measure_coverage:
+        result["coverage"] = _read_jest_coverage_summary(root) if not timed_out else None
     return result
+
+
+def _parse_coverage_xml(path: Path) -> dict | None:
+    try:
+        root_el = ET.parse(path).getroot()
+    except (ET.ParseError, OSError):
+        return None
+    line_rate = root_el.get("line-rate")
+    if line_rate is None:
+        return None
+    branch_rate = root_el.get("branch-rate")
+    return {
+        "line_coverage_percent": round(float(line_rate) * 100, 1),
+        "branch_coverage_percent": round(float(branch_rate) * 100, 1) if branch_rate is not None else None,
+    }
+
+
+def _read_jest_coverage_summary(root: Path) -> dict | None:
+    path = root / "coverage" / "coverage-summary.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    total = data.get("total")
+    if not total:
+        return None
+    return {
+        "line_coverage_percent": total.get("lines", {}).get("pct"),
+        "branch_coverage_percent": total.get("branches", {}).get("pct"),
+    }
+
+
+def validate_pytest_collection(root: Path, node_target: str, timeout: int = 30) -> dict:
+    """Collection-only pass: can pytest even IMPORT this file without
+    executing any test body? Distinguishes a broken generated file
+    (syntax/import error) from a real test result - the validation step a
+    real tester does before trusting generated content."""
+    python_exe, _ = project_env.resolve_python_interpreter(root)
+    cmd = [python_exe, "-m", "pytest", "--collect-only", "-q", node_target]
+    returncode, stdout, stderr, _duration, timed_out = _run_subprocess(cmd, root, timeout)
+    return {"valid": not timed_out and returncode == 0, "output": _truncate(stdout + stderr)}
+
+
+def validate_jest_collection(root: Path, test_file: str, timeout: int = 30) -> dict:
+    cmd = ["npx", "--no-install", "jest", "--listTests", test_file]
+    returncode, stdout, stderr, _duration, timed_out = _run_subprocess(cmd, root, timeout)
+    return {"valid": not timed_out and returncode == 0, "output": _truncate(stdout + stderr)}
 
 
 # --- internals ---

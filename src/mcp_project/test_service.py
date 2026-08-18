@@ -15,7 +15,7 @@ answered by calling git_inspector.py / file_reader.py directly.
 
 from pathlib import Path
 
-from . import failure_parser, git_inspector, test_discovery, test_executor
+from . import failure_classification, failure_parser, git_inspector, test_authoring, test_discovery, test_executor
 from .investigation import Evidence, TestInvestigationResult, score_confidence
 from .security import PathSecurityError, resolve_within_project
 from .test_history import TestCaseResult, TestRun, TestRunStore
@@ -83,8 +83,10 @@ def run_file(root: Path, project_id: str, store: TestRunStore, test_file: str, t
     return result
 
 
-def run_suite(root: Path, project_id: str, store: TestRunStore, timeout: int = DEFAULT_TIMEOUT_SECONDS) -> dict:
-    run = _execute(root, project_id, store, "suite", None, None, _clamp_timeout(timeout))
+def run_suite(
+    root: Path, project_id: str, store: TestRunStore, timeout: int = DEFAULT_TIMEOUT_SECONDS, measure_coverage: bool = False
+) -> dict:
+    run = _execute(root, project_id, store, "suite", None, None, _clamp_timeout(timeout), measure_coverage=measure_coverage)
     result = {
         "run_id": run.run_id,
         "status": run.status,
@@ -96,6 +98,8 @@ def run_suite(root: Path, project_id: str, store: TestRunStore, timeout: int = D
     }
     if run.environment_setup is not None:
         result["environment_setup"] = run.environment_setup
+    if measure_coverage:
+        result["coverage"] = run.coverage
     return result
 
 
@@ -207,7 +211,7 @@ def investigate(root: Path, project_id: str, store: TestRunStore, test_file: str
     if run.status != "failed":
         return TestInvestigationResult(
             test=test_name, test_file=test_file, status=run.status,
-            failure=None, likely_cause=None, evidence=[], confidence="low",
+            failure=None, likely_cause=None, evidence=[], confidence="low", classification=None,
         )
 
     failure_info = get_failure(store, run.run_id)
@@ -289,6 +293,22 @@ def investigate(root: Path, project_id: str, store: TestRunStore, test_file: str
     elif confidence == "medium":
         likely_cause = f"{failing_file} was recently modified; likely related, but no passing/failing comparison confirms it."
 
+    case = _primary_failing_case(run)
+    parsed = failure_parser.parse_failure(run.framework, case.failure_message, case.failure_text) if case else {"frames": []}
+    classification = failure_classification.classify_failure(
+        exception=failure_info["exception"],
+        frames=parsed["frames"],
+        test_file=test_file,
+        # Single-test scope here has no sibling-run data (investigate() only
+        # runs the one test) - test_generation.py's self-correction loop
+        # supplies this signal, since it runs at whole-file granularity.
+        sibling_passed=0,
+        sibling_failed=0,
+        app_file_recently_changed=failure_file_has_recent_changes,
+        is_generated_test=_is_generated_test_path(test_file),
+        has_prior_passing_run=previous_passing is not None,
+    )
+
     return TestInvestigationResult(
         test=test_name,
         test_file=test_file,
@@ -297,10 +317,15 @@ def investigate(root: Path, project_id: str, store: TestRunStore, test_file: str
         likely_cause=likely_cause,
         evidence=evidence,
         confidence=confidence,
+        classification=classification,
     )
 
 
 # --- internals ---
+
+
+def _is_generated_test_path(test_file: str) -> bool:
+    return test_authoring.GENERATED_SUBDIR in Path(test_file).parts
 
 
 def _clamp_timeout(timeout: int) -> int:
@@ -337,7 +362,10 @@ def _node_target(root: Path, test_file: str, test_name: str) -> str:
     return f"{test_file}::{test_name}"
 
 
-def _execute(root: Path, project_id: str, store: TestRunStore, scope: str, test_file: str | None, test_name: str | None, timeout: int) -> TestRun:
+def _execute(
+    root: Path, project_id: str, store: TestRunStore, scope: str, test_file: str | None, test_name: str | None,
+    timeout: int, measure_coverage: bool = False,
+) -> TestRun:
     framework = test_discovery.discover_tests(root)["framework"]
     if framework is None:
         raise test_executor.TestExecutionError("No supported test framework (pytest/unittest/Jest) detected for this project")
@@ -350,9 +378,9 @@ def _execute(root: Path, project_id: str, store: TestRunStore, scope: str, test_
         node_target = test_file
 
     if framework == "Jest":
-        result = test_executor.run_jest(root, test_file, test_name, timeout=timeout)
+        result = test_executor.run_jest(root, test_file, test_name, timeout=timeout, measure_coverage=measure_coverage)
     else:
-        result = test_executor.run_pytest(root, node_target, timeout=timeout)
+        result = test_executor.run_pytest(root, node_target, timeout=timeout, measure_coverage=measure_coverage)
 
     run = TestRun(
         run_id=store.next_run_id(),
@@ -373,6 +401,7 @@ def _execute(root: Path, project_id: str, store: TestRunStore, scope: str, test_
         commit=git_inspector.get_current_commit(root),
         cases=[TestCaseResult(**c) for c in result["cases"]],
         environment_setup=result.get("environment_setup"),
+        coverage=result.get("coverage"),
     )
     store.save(run)
     return run

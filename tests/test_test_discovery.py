@@ -132,3 +132,97 @@ def test_get_test_case_raises_for_missing_test_name(tmp_path):
 
     with pytest.raises(TestDiscoveryError):
         get_test_case(tmp_path, "test_auth.py", "test_does_not_exist")
+
+
+# --- framework detection evidence + confidence ---
+
+
+def test_discover_tests_no_tests_has_no_confidence_or_evidence(tmp_path):
+    (tmp_path / "README.md").write_text("hello")
+
+    result = discover_tests(tmp_path)
+
+    assert result["tests_detected"] is False
+    assert result["confidence"] is None
+    assert result["evidence"] == []
+
+
+def test_discover_tests_pytest_from_filenames_alone_is_medium_confidence(tmp_path):
+    (tmp_path / "test_auth.py").write_text("def test_login():\n    assert True\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["tests_detected"] is True
+    assert result["confidence"] == "medium"
+    assert len(result["evidence"]) == 1
+    assert "naming convention" in result["evidence"][0]
+
+
+def test_discover_tests_pytest_with_declared_dependency_is_high_confidence(tmp_path):
+    (tmp_path / "test_auth.py").write_text("def test_login():\n    assert True\n")
+    (tmp_path / "requirements.txt").write_text("pytest\nrequests\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "high"
+    assert any("dependency" in e for e in result["evidence"])
+
+
+def test_discover_tests_pytest_with_config_file_is_high_confidence(tmp_path):
+    (tmp_path / "test_auth.py").write_text("def test_login():\n    assert True\n")
+    (tmp_path / "pytest.ini").write_text("[pytest]\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "high"
+    assert any("pytest.ini" in e for e in result["evidence"])
+
+
+def test_discover_tests_pytest_with_pyproject_section_is_high_confidence(tmp_path):
+    (tmp_path / "test_auth.py").write_text("def test_login():\n    assert True\n")
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\naddopts = '-v'\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "high"
+    assert any("tool.pytest" in e for e in result["evidence"])
+
+
+def test_discover_tests_unittest_usage_is_high_confidence(tmp_path):
+    (tmp_path / "test_auth.py").write_text(
+        "import unittest\n\nclass TestAuth(unittest.TestCase):\n    def test_login(self):\n        pass\n"
+    )
+
+    result = discover_tests(tmp_path)
+
+    assert result["framework"] == "unittest"
+    assert result["confidence"] == "high"
+    assert any("TestCase" in e for e in result["evidence"])
+
+
+def test_discover_tests_jest_from_filenames_alone_is_medium_confidence(tmp_path):
+    (tmp_path / "auth.test.js").write_text("test('logs in', () => { expect(true).toBe(true); });\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "medium"
+
+
+def test_discover_tests_jest_with_declared_dependency_is_high_confidence(tmp_path):
+    (tmp_path / "auth.test.js").write_text("test('logs in', () => { expect(true).toBe(true); });\n")
+    (tmp_path / "package.json").write_text('{"devDependencies": {"jest": "^29.0.0"}}')
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "high"
+    assert any("jest" in e and "dependency" in e for e in result["evidence"])
+
+
+def test_discover_tests_jest_with_config_file_is_high_confidence(tmp_path):
+    (tmp_path / "auth.test.js").write_text("test('logs in', () => { expect(true).toBe(true); });\n")
+    (tmp_path / "jest.config.js").write_text("module.exports = {};\n")
+
+    result = discover_tests(tmp_path)
+
+    assert result["confidence"] == "high"
+    assert any("jest.config" in e for e in result["evidence"])

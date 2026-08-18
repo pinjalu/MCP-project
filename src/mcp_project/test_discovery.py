@@ -11,6 +11,7 @@ frameworks (Mocha, Vitest, nose, ...) are out of scope for this step.
 """
 
 import ast
+import json
 import os
 import re
 from pathlib import Path
@@ -20,8 +21,15 @@ from .security import resolve_within_project
 
 MAX_SOURCE_CHARS = 5_000
 
-_PY_TEST_FILE_RE = re.compile(r"^(test_.+|.+_test)\.py$")
-_JS_TEST_FILE_RE = re.compile(r"^.+\.(test|spec)\.(js|jsx|ts|tsx)$")
+PY_TEST_FILE_RE = re.compile(r"^(test_.+|.+_test)\.py$")
+JS_TEST_FILE_RE = re.compile(r"^.+\.(test|spec)\.(js|jsx|ts|tsx)$")
+
+# Evidence sources for framework-detection confidence (see
+# _gather_framework_evidence). Content-checked, not just filename presence -
+# same "read the actual dependency list" discipline as ml_detector.py.
+_PY_DEPENDENCY_FILE_NAMES = ("requirements.txt", "pyproject.toml", "setup.py", "Pipfile")
+_PYTEST_CONFIG_FILE_NAMES = ("pytest.ini", "tox.ini")
+_JEST_CONFIG_FILE_NAMES = ("jest.config.js", "jest.config.ts", "jest.config.mjs", "jest.config.cjs", "jest.config.json")
 
 _JEST_TEST_RE = re.compile(r"""^\s*(?:test|it)(?:\.\w+)?\(\s*['"`](?P<name>[^'"`]+)['"`]""")
 _JEST_DESCRIBE_RE = re.compile(r"""^\s*describe(?:\.\w+)?\(\s*['"`](?P<name>[^'"`]+)['"`]""")
@@ -51,7 +59,16 @@ def discover_tests(root: Path) -> dict:
         test_files = []
 
     test_directories = sorted({str(Path(f).parent.as_posix()) for f in test_files} - {"."})
-    return {"framework": framework, "test_directories": test_directories, "test_files": sorted(test_files)}
+    evidence = _gather_framework_evidence(root, framework, test_files) if framework else []
+    confidence = _confidence_from_evidence(evidence) if framework else None
+    return {
+        "framework": framework,
+        "test_directories": test_directories,
+        "test_files": sorted(test_files),
+        "tests_detected": bool(test_files),
+        "confidence": confidence,
+        "evidence": evidence,
+    }
 
 
 def list_test_files(root: Path) -> list[str]:
@@ -66,7 +83,7 @@ def list_test_cases(root: Path, test_file: str) -> list[dict]:
     if target.suffix == ".py":
         tree = _parse_python(target)
         return _list_python_test_cases(tree)
-    if _JS_TEST_FILE_RE.match(target.name):
+    if JS_TEST_FILE_RE.match(target.name):
         source = _read_text(target)
         return _list_jest_test_cases(source)
 
@@ -99,6 +116,94 @@ def get_test_case(root: Path, test_file: str, test_name: str) -> dict:
     }
 
 
+# --- framework detection evidence (Part 2: never guess silently) ---
+
+
+def _gather_framework_evidence(root: Path, framework: str, test_files: list[str]) -> list[str]:
+    """Human-readable reasons WHY `framework` was picked, one entry per
+    independent signal that corroborates it. Matching test-file names is
+    always the weakest signal (naming can be coincidental) - a declared
+    dependency, a config file, or (for unittest) actual TestCase usage is
+    what raises confidence, via _confidence_from_evidence."""
+    evidence: list[str] = []
+    if test_files:
+        plural = "s" if len(test_files) != 1 else ""
+        evidence.append(f"{len(test_files)} test file{plural} found matching {framework}'s naming convention")
+
+    if framework == "pytest":
+        if _py_dependency_declared(root, "pytest"):
+            evidence.append("pytest declared as a dependency")
+        config_file = _first_existing(root, _PYTEST_CONFIG_FILE_NAMES)
+        if config_file:
+            evidence.append(f"{config_file} configuration file found")
+        elif _file_contains(root, "pyproject.toml", "[tool.pytest"):
+            evidence.append("pyproject.toml has a [tool.pytest.ini_options] section")
+        elif _file_contains(root, "setup.cfg", "[tool:pytest]"):
+            evidence.append("setup.cfg has a [tool:pytest] section")
+
+    elif framework == "unittest":
+        evidence.append("a unittest.TestCase subclass was found in test source")
+
+    elif framework == "Jest":
+        if _package_json_declares_dependency(root, "jest"):
+            evidence.append("jest declared as a dependency in package.json")
+        if _first_existing(root, _JEST_CONFIG_FILE_NAMES):
+            evidence.append("jest.config.* file found")
+        elif _package_json_has_key(root, "jest"):
+            evidence.append('package.json has a top-level "jest" configuration key')
+
+    return evidence
+
+
+def _confidence_from_evidence(evidence: list[str]) -> str:
+    if len(evidence) >= 2:
+        return "high"
+    if len(evidence) == 1:
+        return "medium"
+    return "low"
+
+
+def _py_dependency_declared(root: Path, name: str) -> bool:
+    return any(_file_contains(root, filename, name) for filename in _PY_DEPENDENCY_FILE_NAMES)
+
+
+def _first_existing(root: Path, names: tuple[str, ...]) -> str | None:
+    return next((name for name in names if (root / name).is_file()), None)
+
+
+def _file_contains(root: Path, filename: str, needle: str) -> bool:
+    path = root / filename
+    if not path.is_file():
+        return False
+    try:
+        return needle.lower() in path.read_text(encoding="utf-8", errors="replace").lower()
+    except OSError:
+        return False
+
+
+def _package_json_declares_dependency(root: Path, name: str) -> bool:
+    data = _read_package_json(root)
+    if data is None:
+        return False
+    deps = {**(data.get("dependencies") or {}), **(data.get("devDependencies") or {})}
+    return any(name in dep_name for dep_name in deps)
+
+
+def _package_json_has_key(root: Path, key: str) -> bool:
+    data = _read_package_json(root)
+    return data is not None and key in data
+
+
+def _read_package_json(root: Path) -> dict | None:
+    path = root / "package.json"
+    if not path.is_file():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8", errors="replace"))
+    except (json.JSONDecodeError, OSError):
+        return None
+
+
 # --- internals ---
 
 
@@ -120,9 +225,9 @@ def _walk_test_files(root: Path) -> tuple[list[str], list[str]]:
         dirnames[:] = [d for d in dirnames if d not in IGNORED_DIR_NAMES]
         for filename in filenames:
             rel = (Path(dirpath) / filename).relative_to(resolved_root).as_posix()
-            if _PY_TEST_FILE_RE.match(filename):
+            if PY_TEST_FILE_RE.match(filename):
                 python_files.append(rel)
-            elif _JS_TEST_FILE_RE.match(filename):
+            elif JS_TEST_FILE_RE.match(filename):
                 js_files.append(rel)
 
     return python_files, js_files

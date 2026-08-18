@@ -57,6 +57,11 @@ class TestRun(BaseModel):
         description="Set only when this run triggered an automatic dependency install (project_env.py); "
         "None on every ordinary run, including every run against an already-set-up project.",
     )
+    coverage: dict | None = Field(
+        default=None,
+        description="Set only when the caller opted into coverage measurement (the QA report path); "
+        "None for every ordinary run_test/run_test_file/run_test_suite call.",
+    )
 
 
 class TestRunNotFoundError(Exception):

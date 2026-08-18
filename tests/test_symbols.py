@@ -1,6 +1,6 @@
 import pytest
 
-from mcp_project.symbols import SymbolAnalysisError, find_references, find_symbol
+from mcp_project.symbols import SymbolAnalysisError, find_references, find_symbol, list_definitions
 
 
 def test_find_symbol_detects_class(tmp_path):
@@ -100,3 +100,68 @@ def test_find_references_no_references_returns_empty(tmp_path):
 def test_find_references_raises_for_missing_root(tmp_path):
     with pytest.raises(SymbolAnalysisError):
         find_references(tmp_path / "does-not-exist", "Foo")
+
+
+# --- list_definitions ---
+
+
+def test_list_definitions_captures_function_args_and_docstring(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "def calculate_discount(price, percent=10):\n    \"\"\"Apply a percentage discount.\"\"\"\n    return price\n"
+    )
+
+    definitions = list_definitions(tmp_path)
+
+    assert definitions == [
+        {
+            "file": "a.py",
+            "type": "function",
+            "name": "calculate_discount",
+            "class": None,
+            "line": 1,
+            "decorators": [],
+            "bases": [],
+            "args": ["price", "percent"],
+            "docstring": "Apply a percentage discount.",
+        }
+    ]
+
+
+def test_list_definitions_captures_method_with_class_and_excludes_self(tmp_path):
+    (tmp_path / "a.py").write_text("class UserService:\n    def create_user(self, name):\n        pass\n")
+
+    definitions = list_definitions(tmp_path)
+
+    method = next(d for d in definitions if d["type"] == "method")
+    assert method["name"] == "create_user"
+    assert method["class"] == "UserService"
+    assert method["args"] == ["name"]
+
+
+def test_list_definitions_captures_decorators_and_bases(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "class UserView(APIView):\n"
+        "    @app.get('/users')\n"
+        "    def list_users(self):\n"
+        "        pass\n"
+    )
+
+    definitions = list_definitions(tmp_path)
+
+    view = next(d for d in definitions if d["type"] == "class")
+    assert view["bases"] == ["APIView"]
+    method = next(d for d in definitions if d["type"] == "method")
+    assert method["decorators"] == ["app.get"]
+
+
+def test_list_definitions_finds_everything_undiscriminated_by_name(tmp_path):
+    (tmp_path / "a.py").write_text("class Foo:\n    def bar(self):\n        pass\n\n\ndef baz():\n    pass\n")
+
+    names = {d["name"] for d in list_definitions(tmp_path)}
+
+    assert names == {"Foo", "bar", "baz"}
+
+
+def test_list_definitions_raises_for_missing_root(tmp_path):
+    with pytest.raises(SymbolAnalysisError):
+        list_definitions(tmp_path / "does-not-exist")

@@ -43,6 +43,19 @@ def test_discover_tests_tool_detects_pytest(tmp_path):
     assert payload["test_files"] == ["test_sample.py"]
 
 
+def test_discover_tests_tool_reports_confidence_and_evidence(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    (tmp_path / "requirements.txt").write_text("pytest\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    payload = _payload(_call(mcp, "discover_tests", {"project_id": project_id}))
+
+    assert payload["tests_detected"] is True
+    assert payload["confidence"] == "high"
+    assert any("dependency" in e for e in payload["evidence"])
+
+
 def test_list_test_cases_tool_returns_cases(tmp_path):
     (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
     mcp = _new_server()
@@ -70,6 +83,62 @@ def test_get_test_case_tool_rejects_unknown_project_id():
     mcp = _new_server()
     with pytest.raises(ToolError):
         _call(mcp, "get_test_case", {"project_id": "ghost", "test_file": "x.py", "test_name": "test_x"})
+
+
+# --- authoring ---
+
+
+def test_write_test_file_tool_creates_a_real_file(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    payload = _payload(
+        _call(
+            mcp,
+            "write_test_file",
+            {"project_id": project_id, "test_file": "test_new.py", "content": "def test_ok():\n    assert True\n"},
+        )
+    )
+
+    assert payload == {"path": "test_new.py", "created": True, "size_bytes": len(b"def test_ok():\n    assert True\n")}
+    assert (tmp_path / "test_new.py").read_text() == "def test_ok():\n    assert True\n"
+
+
+def test_write_test_file_tool_then_run_test_file_reports_a_real_pass(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    _call(
+        mcp,
+        "write_test_file",
+        {"project_id": project_id, "test_file": "test_generated.py", "content": "def test_ok():\n    assert 1 + 1 == 2\n"},
+    )
+    result = _payload(_call(mcp, "run_test_file", {"project_id": project_id, "test_file": "test_generated.py"}))
+
+    assert result["status"] == "passed"
+
+
+def test_write_test_file_tool_rejects_non_test_filename(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    with pytest.raises(ToolError):
+        _call(mcp, "write_test_file", {"project_id": project_id, "test_file": "main.py", "content": "print(1)"})
+    assert not (tmp_path / "main.py").exists()
+
+
+def test_write_test_file_tool_rejects_path_traversal(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    with pytest.raises(ToolError):
+        _call(mcp, "write_test_file", {"project_id": project_id, "test_file": "../test_escape.py", "content": "x"})
+
+
+def test_write_test_file_tool_rejects_unknown_project_id():
+    mcp = _new_server()
+    with pytest.raises(ToolError):
+        _call(mcp, "write_test_file", {"project_id": "ghost", "test_file": "test_x.py", "content": "x"})
 
 
 # --- execution ---
@@ -306,6 +375,8 @@ def test_investigate_test_failure_tool_returns_evidence_for_failing_test(tmp_pat
     assert payload["status"] == "failed"
     assert payload["failure"]["type"] == "AssertionError"
     assert any(e["type"] == "stack_trace" for e in payload["evidence"])
+    assert payload["classification"]["classification"] == "TEST_FAILURE"
+    assert any("test file itself" in e for e in payload["classification"]["evidence"])
 
 
 def test_investigate_test_failure_tool_rejects_unknown_project_id():
@@ -316,3 +387,60 @@ def test_investigate_test_failure_tool_rejects_unknown_project_id():
             "investigate_test_failure",
             {"project_id": "ghost", "test_file": "test_sample.py", "test_name": "test_ok"},
         )
+
+
+# --- test_project (the AI QA/Test Engineer workflow) ---
+
+
+def test_test_project_tool_runs_existing_tests_without_generation(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    payload = _payload(_call(mcp, "test_project", {"project_id": project_id, "generate_missing_tests": False}))
+
+    assert payload["tests_detected"] is True
+    assert payload["existing_run"]["status"] == "passed"
+    assert payload["generated_tests"] == []
+
+
+def test_test_project_tool_dry_run_only_analyzes(tmp_path):
+    (tmp_path / "auth.py").write_text("def login(username, password):\n    pass\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    payload = _payload(_call(mcp, "test_project", {"project_id": project_id, "dry_run": True}))
+
+    assert payload["generated_tests"] == []
+    assert len(payload["gaps"]) == 1
+    assert payload["gaps"][0]["name"] == "login"
+
+
+def test_test_project_tool_rejects_unknown_project_id():
+    mcp = _new_server()
+    with pytest.raises(ToolError):
+        _call(mcp, "test_project", {"project_id": "ghost"})
+
+
+def test_test_project_tool_rejects_negative_max_generated_tests(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    with pytest.raises(ToolError):
+        _call(mcp, "test_project", {"project_id": project_id, "max_generated_tests": -1})
+
+
+def test_test_project_tool_accepts_a_model_override_for_generation(tmp_path, monkeypatch):
+    from mcp_project import test_generation
+
+    (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n")
+    captured_models = []
+    monkeypatch.setattr(
+        test_generation.llm_client, "generate_text",
+        lambda prompt, model=None: captured_models.append(model) or "def test_x():\n    assert True\n",
+    )
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    _call(mcp, "test_project", {"project_id": project_id, "model": "qwen2.5:3b"})
+
+    assert captured_models == ["qwen2.5:3b"]

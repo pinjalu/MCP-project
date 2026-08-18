@@ -12,7 +12,7 @@ from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bug_service, code_search, file_reader, git_inspector, github_connector, messaging_service, ml_service, symbols, test_service
+from . import bug_service, code_search, file_reader, git_inspector, github_connector, llm_client, messaging_service, ml_service, qa_orchestrator, symbols, test_authoring, test_service
 from .bug_models import BugInvestigationStore
 from .connector_store import ConnectorStore
 from .detectors import build_profile
@@ -190,8 +190,10 @@ def create_server(
     @mcp.tool()
     def discover_tests(project_id: str) -> dict:
         """Discover a registered project's testing setup: which framework it
-        uses (pytest/unittest/Jest) and which files contain tests. Read-only -
-        never runs anything."""
+        uses (pytest/unittest/Jest) and which files contain tests. Includes
+        tests_detected, confidence (high/medium/low), and evidence (why that
+        framework was picked - declared dependency, config file, etc) - never
+        a silent guess. Read-only - never runs anything."""
         project = registry.get(project_id)
         return test_service.discover(Path(project.path))
 
@@ -213,6 +215,20 @@ def create_server(
         """Get one test case's location, framework, and (size-limited) source code."""
         project = registry.get(project_id)
         return test_service.get_case(Path(project.path), test_file, test_name)
+
+    @mcp.tool()
+    def write_test_file(project_id: str, test_file: str, content: str) -> dict:
+        """Create or update a test file inside a registered project. test_file
+        must look like a test file name (e.g. 'test_foo.py', 'foo_test.py',
+        'foo.test.js', 'foo.spec.js') - this tool refuses anything else, so it
+        can never overwrite real source code. Use this to add coverage for a
+        file that has none: read the source with read_project_file, write a
+        matching test with this tool (follow the project's existing framework
+        and conventions - check discover_tests/list_test_files first), then
+        actually run it with run_test_file and report the real result. Never
+        claim a test passes without running it."""
+        project = registry.get(project_id)
+        return test_authoring.write_test_file(Path(project.path), test_file, content)
 
     # --- Step 3: Test Execution ---
 
@@ -298,7 +314,10 @@ def create_server(
         """Run a test and, if it fails, investigate why: parse the failure,
         connect it to source code and recent git history, compare against the
         last known passing run, and return evidence-backed results with a
-        deterministic confidence level (never an invented root cause)."""
+        deterministic confidence level (never an invented root cause). Also
+        classifies the failure as TEST_FAILURE / APPLICATION_FAILURE /
+        ENVIRONMENT_FAILURE / DEPENDENCY_FAILURE / UNKNOWN, with its own
+        evidence - deterministic, no LLM."""
         if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
             raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
 
@@ -307,6 +326,51 @@ def create_server(
             Path(project.path), project.project_id, test_run_store, test_file, test_name, timeout=timeout
         )
         return result.model_dump(mode="json")
+
+    # --- AI QA/Test Engineer: the automatic testing workflow ---
+
+    @mcp.tool()
+    def test_project(
+        project_id: str,
+        generate_missing_tests: bool = True,
+        max_generated_tests: int = 10,
+        dry_run: bool = False,
+        timeout: int = 60,
+        model: str = llm_client.DEFAULT_MODEL,
+    ) -> dict:
+        """The full AI QA/Test Engineer workflow in one call: detect the test
+        framework with evidence, run any existing tests, analyze source code
+        for untested functions/routes and prioritize the gaps, and - unless
+        dry_run or generate_missing_tests=False - generate, validate, run,
+        and (if a generated test is itself wrong) self-correct tests for the
+        highest-priority gaps, via a real call to a local LLM (Ollama).
+        Generated tests are always written to a dedicated generated/
+        subfolder, never mixed with or overwriting human-authored tests, and
+        application source code is never modified - only reported on.
+        Returns a full QAReport: what was found, tested, generated, passed,
+        failed, and what remains unknown. Never claims a project is "fully
+        tested" - dry_run=True skips generation/execution for a quick,
+        read-only analysis first. If the default cloud model is being rate-
+        limited (HTTP 429), pass model to a locally-pulled model instead
+        (one without a ':cloud' suffix, e.g. 'qwen2.5:3b' if you have it
+        pulled) - local models never hit that limit."""
+        if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
+        if max_generated_tests < 0:
+            raise ValueError("max_generated_tests must not be negative")
+
+        project = registry.get(project_id)
+        report = qa_orchestrator.run_qa_workflow(
+            Path(project.path),
+            project.project_id,
+            test_run_store,
+            generate_missing_tests=generate_missing_tests,
+            max_generated_tests=max_generated_tests,
+            dry_run=dry_run,
+            timeout=timeout,
+            model=model,
+        )
+        return report.model_dump()
 
     # --- Step 4: Bug Investigation ---
 

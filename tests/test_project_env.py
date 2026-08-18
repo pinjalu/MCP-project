@@ -2,24 +2,30 @@
 (see test_project_env_real_install.py for the real, slower proof)."""
 
 import os
+import subprocess
 import sys
 
+from mcp_project import project_env
 from mcp_project.project_env import (
     find_js_dependency_file,
     find_python_dependency_file,
     python_venv_executable,
     resolve_js_environment,
     resolve_python_interpreter,
+    venv_has_pytest,
 )
 
 
-def _fake_venv(tmp_path):
+def _fake_venv(tmp_path, with_pytest=True):
     bin_dir = "Scripts" if os.name == "nt" else "bin"
-    exe_name = "python.exe" if os.name == "nt" else "python"
+    py_exe_name = "python.exe" if os.name == "nt" else "python"
     venv_bin = tmp_path / ".venv" / bin_dir
     venv_bin.mkdir(parents=True)
-    fake_python = venv_bin / exe_name
+    fake_python = venv_bin / py_exe_name
     fake_python.write_text("")
+    if with_pytest:
+        pytest_exe_name = "pytest.exe" if os.name == "nt" else "pytest"
+        (venv_bin / pytest_exe_name).write_text("")
     return fake_python
 
 
@@ -74,6 +80,43 @@ def test_resolve_python_interpreter_reuses_existing_venv_without_reinstalling(tm
 
     assert interpreter == str(fake_python)
     assert report is None  # nothing was (re)installed - the venv was just reused
+
+
+def test_venv_has_pytest_false_when_venv_missing_the_pytest_script(tmp_path):
+    _fake_venv(tmp_path, with_pytest=False)
+    assert venv_has_pytest(tmp_path) is False
+
+
+def test_venv_has_pytest_true_when_pytest_script_present(tmp_path):
+    _fake_venv(tmp_path, with_pytest=True)
+    assert venv_has_pytest(tmp_path) is True
+
+
+def test_resolve_python_interpreter_reinstalls_into_a_venv_left_without_pytest(tmp_path, monkeypatch):
+    """Reproduces a real incident: a .venv/ that exists (e.g. an earlier
+    install got killed/timed out before `pip install pytest` finished) must
+    not be treated as ready - it should be installed into again, not reused
+    forever with a permanently missing pytest."""
+    (tmp_path / "requirements.txt").write_text("some-package\n")
+    fake_python = _fake_venv(tmp_path, with_pytest=False)
+
+    calls = []
+
+    def _fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        if cmd[0] == str(fake_python):
+            (fake_python.parent / ("pytest.exe" if os.name == "nt" else "pytest")).write_text("")
+        return subprocess.CompletedProcess(cmd, returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(project_env.subprocess, "run", _fake_run)
+
+    interpreter, report = resolve_python_interpreter(tmp_path)
+
+    assert interpreter == str(fake_python)
+    assert report["attempted"] is True
+    assert report["success"] is True
+    # venv creation was skipped (the folder already existed) - only the pip install ran
+    assert all("venv" not in cmd for cmd in calls)
 
 
 # --- JS detection ---

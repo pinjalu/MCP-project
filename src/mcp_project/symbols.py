@@ -45,6 +45,29 @@ def find_symbol(root: Path, symbol: str) -> list[dict]:
     return sorted(matches, key=lambda m: (m["file"], m["line"]))
 
 
+def list_definitions(root: Path) -> list[dict]:
+    """Every class/function/method DEFINITION in the project, undiscriminated
+    by name - the name-agnostic sibling of find_symbol(), built on the exact
+    same walk. Each entry also carries decorators/bases/args/docstring, which
+    find_symbol() doesn't need but callers doing source analysis (as opposed
+    to a lookup) do."""
+    if not root.exists() or not root.is_dir():
+        raise SymbolAnalysisError(f"Cannot analyze missing directory: {root}")
+
+    resolved_root = root.resolve()
+    definitions: list[dict] = []
+
+    for file_path in _iter_python_files(resolved_root):
+        parsed = _parse_file(file_path)
+        if parsed is None:
+            continue
+        tree, _source_lines = parsed
+        file_rel = file_path.relative_to(resolved_root).as_posix()
+        definitions.extend(_find_all_definitions(tree, file_rel))
+
+    return sorted(definitions, key=lambda d: (d["file"], d["line"]))
+
+
 def find_references(root: Path, symbol: str) -> list[dict]:
     """Find places `symbol` is USED (referenced), not where it's defined.
 
@@ -98,6 +121,84 @@ def _parse_file(file_path: Path):
     except SyntaxError:
         return None
     return tree, source.splitlines()
+
+
+def _find_all_definitions(tree: ast.AST, file_rel: str) -> list[dict]:
+    """Same shape of walk as _find_definitions, minus the name filter, plus
+    the extra metadata (decorators/bases/args/docstring) source analysis
+    needs that a plain symbol lookup doesn't."""
+    definitions: list[dict] = []
+
+    def visit(node: ast.AST, enclosing_class: str | None) -> None:
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                definitions.append(
+                    {
+                        "file": file_rel,
+                        "type": "class",
+                        "name": child.name,
+                        "class": None,
+                        "line": child.lineno,
+                        "decorators": [_decorator_text(d) for d in child.decorator_list],
+                        "bases": [b for b in (_base_name(base) for base in child.bases) if b],
+                        "args": [],
+                        "docstring": _first_docstring_line(child),
+                    }
+                )
+                visit(child, enclosing_class=child.name)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                definitions.append(
+                    {
+                        "file": file_rel,
+                        "type": "method" if enclosing_class else "function",
+                        "name": child.name,
+                        "class": enclosing_class,
+                        "line": child.lineno,
+                        "decorators": [_decorator_text(d) for d in child.decorator_list],
+                        "bases": [],
+                        "args": _arg_names(child.args),
+                        "docstring": _first_docstring_line(child),
+                    }
+                )
+                visit(child, enclosing_class=None)  # nested defs inside a function are not methods
+            else:
+                visit(child, enclosing_class=enclosing_class)
+
+    visit(tree, enclosing_class=None)
+    return definitions
+
+
+def _decorator_text(node: ast.expr) -> str:
+    """'@app.get(\"/x\")' -> 'app.get', '@staticmethod' -> 'staticmethod' -
+    enough to recognize route decorators without a full expression evaluator."""
+    target = node.func if isinstance(node, ast.Call) else node
+    if isinstance(target, ast.Attribute) and isinstance(target.value, (ast.Name, ast.Attribute)):
+        return f"{_decorator_text(target.value)}.{target.attr}"
+    if isinstance(target, ast.Name):
+        return target.id
+    return "?"
+
+
+def _base_name(base: ast.expr) -> str | None:
+    if isinstance(base, ast.Attribute):
+        return base.attr
+    if isinstance(base, ast.Name):
+        return base.id
+    return None
+
+
+def _arg_names(args: ast.arguments) -> list[str]:
+    names = [a.arg for a in [*args.posonlyargs, *args.args, *args.kwonlyargs] if a.arg not in ("self", "cls")]
+    if args.vararg:
+        names.append(f"*{args.vararg.arg}")
+    if args.kwarg:
+        names.append(f"**{args.kwarg.arg}")
+    return names
+
+
+def _first_docstring_line(node: ast.AST) -> str | None:
+    doc = ast.get_docstring(node)
+    return doc.strip().splitlines()[0] if doc else None
 
 
 def _find_definitions(tree: ast.AST, symbol: str, file_rel: str) -> list[dict]:

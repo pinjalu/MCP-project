@@ -155,10 +155,23 @@
   .tool-call summary {
     cursor: pointer;
     display: flex;
-    align-items: center;
-    gap: 6px;
+    align-items: baseline;
+    gap: 8px;
   }
+  .tool-call .status {
+    font-size: 10px;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(34, 197, 94, 0.18);
+    color: #16a34a;
+    flex-shrink: 0;
+  }
+  .tool-call .status.error { background: rgba(239, 68, 68, 0.18); color: var(--error); }
   .tool-call .name { font-weight: 600; }
+  .tool-call .args { opacity: 0.75; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-call-error { border-color: var(--error); }
   .tool-call pre {
     margin: 6px 0 0;
     white-space: pre-wrap;
@@ -282,6 +295,26 @@ function addUserBubble(text) {
   scrollToBottom();
 }
 
+function formatArguments(args) {
+  const entries = Object.entries(args || {});
+  if (!entries.length) return '';
+  return entries
+    .map(([key, value]) => {
+      let text = typeof value === 'string' ? value : JSON.stringify(value);
+      if (text.length > 60) text = text.slice(0, 57) + '...';
+      return `${key}: ${text}`;
+    })
+    .join(', ');
+}
+
+function formatResult(text) {
+  try {
+    return JSON.stringify(JSON.parse(text), null, 2);
+  } catch (e) {
+    return text; // not JSON (plain error text, etc.) - show as-is
+  }
+}
+
 function addToolCalls(events) {
   if (!events || !events.length) return;
   const wrap = document.createElement('div');
@@ -289,12 +322,18 @@ function addToolCalls(events) {
   const container = document.createElement('div');
   container.className = 'tool-calls';
   events.forEach(ev => {
+    const isError = typeof ev.result === 'string' && ev.result.startsWith('ERROR:');
     const details = document.createElement('details');
-    details.className = 'tool-call';
+    details.className = 'tool-call' + (isError ? ' tool-call-error' : '');
     const summary = document.createElement('summary');
-    summary.innerHTML = `<span class="name">🔧 ${escapeHtml(ev.name)}</span><span>(${escapeHtml(JSON.stringify(ev.arguments))})</span>`;
+    const statusLabel = isError ? 'failed' : 'ok';
+    const argsText = formatArguments(ev.arguments);
+    summary.innerHTML =
+      `<span class="status ${isError ? 'error' : ''}">${statusLabel}</span>` +
+      `<span class="name">${escapeHtml(ev.name)}</span>` +
+      (argsText ? `<span class="args">${escapeHtml(argsText)}</span>` : '');
     const pre = document.createElement('pre');
-    pre.textContent = ev.result;
+    pre.textContent = formatResult(ev.result);
     details.appendChild(summary);
     details.appendChild(pre);
     container.appendChild(details);
