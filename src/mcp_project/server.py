@@ -8,6 +8,7 @@ from ProjectRegistry.get() and nowhere else - that's what keeps every tool,
 old and new, isolated to exactly the project it was asked about.
 """
 
+import threading
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
@@ -18,6 +19,7 @@ from .connector_store import ConnectorStore
 from .detectors import build_profile
 from .investigation_engine import InvestigationEngine
 from .investigation_models import InvestigationStore
+from .qa_task_store import QATaskStore
 from .registry import ProjectRegistry
 from .scanner import ProjectScanner
 from .test_history import TestRunStore
@@ -29,23 +31,25 @@ def create_server(
     bug_investigation_store: BugInvestigationStore | None = None,
     investigation_store: InvestigationStore | None = None,
     connector_store: ConnectorStore | None = None,
+    qa_task_store: QATaskStore | None = None,
 ) -> MCPServer:
     """Build the MCP server and wire its tools to a ProjectRegistry and the
     stores each investigation layer needs.
 
-    All four are passed in (instead of always creating fresh globals
-    inside this function) so tests can supply their own isolated instances
-    instead of sharing state across every test. The Step 6 InvestigationEngine
-    is built on top of the SAME registry/test_run_store/bug_investigation_store
-    every other tool uses - a bug sub-investigation triggered through the
-    new investigate() tool shows up in get_bug_context() etc. too, exactly
-    as if start_bug_investigation() had been called directly.
+    All are passed in (instead of always creating fresh globals inside this
+    function) so tests can supply their own isolated instances instead of
+    sharing state across every test. The Step 6 InvestigationEngine is built
+    on top of the SAME registry/test_run_store/bug_investigation_store every
+    other tool uses - a bug sub-investigation triggered through the new
+    investigate() tool shows up in get_bug_context() etc. too, exactly as if
+    start_bug_investigation() had been called directly.
     """
     registry = registry if registry is not None else ProjectRegistry()
     test_run_store = test_run_store if test_run_store is not None else TestRunStore()
     bug_investigation_store = bug_investigation_store if bug_investigation_store is not None else BugInvestigationStore()
     investigation_store = investigation_store if investigation_store is not None else InvestigationStore()
     connector_store = connector_store if connector_store is not None else ConnectorStore()
+    qa_task_store = qa_task_store if qa_task_store is not None else QATaskStore()
     engine = InvestigationEngine(registry, test_run_store, bug_investigation_store, investigation_store)
     scanner = ProjectScanner()
     mcp = MCPServer("mcp-project")
@@ -371,6 +375,70 @@ def create_server(
             model=model,
         )
         return report.model_dump()
+
+    @mcp.tool()
+    def start_qa_task(
+        project_id: str,
+        generate_missing_tests: bool = True,
+        max_generated_tests: int = 10,
+        dry_run: bool = False,
+        timeout: int = 60,
+        model: str = llm_client.DEFAULT_MODEL,
+    ) -> dict:
+        """Starts test_project()'s full AI QA/Test Engineer workflow in the
+        BACKGROUND and returns immediately with a task_id - for callers (the
+        web UI's "Run Tests" panel) that want live progress and the ability
+        to stop a run instead of one opaque multi-minute wait. Poll
+        get_qa_task_status(task_id) for progress/result; call
+        stop_qa_task(task_id) to request cancellation. Prefer the plain
+        test_project() tool when you just want the final report in one call
+        and don't need progress or cancellation."""
+        if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
+        if max_generated_tests < 0:
+            raise ValueError("max_generated_tests must not be negative")
+
+        project = registry.get(project_id)
+        task = qa_task_store.create(project.project_id)
+
+        def _run_in_background() -> None:
+            try:
+                report = qa_orchestrator.run_qa_workflow(
+                    Path(project.path),
+                    project.project_id,
+                    test_run_store,
+                    generate_missing_tests=generate_missing_tests,
+                    max_generated_tests=max_generated_tests,
+                    dry_run=dry_run,
+                    timeout=timeout,
+                    model=model,
+                    progress=lambda message: qa_task_store.append_step(task.task_id, message),
+                    should_cancel=lambda: qa_task_store.is_cancel_requested(task.task_id),
+                )
+                qa_task_store.mark_completed(task.task_id, report.model_dump())
+            except Exception as e:  # a crash mid-run must still be visible to the poller, not silently lost
+                qa_task_store.mark_failed(task.task_id, str(e))
+
+        threading.Thread(target=_run_in_background, daemon=True).start()
+        return {"task_id": task.task_id}
+
+    @mcp.tool()
+    def get_qa_task_status(task_id: str) -> dict:
+        """Current status of a background QA task started with
+        start_qa_task(): status ("running"/"completed"/"failed"/"cancelled"),
+        the live step log so far, and the final QAReport once status is
+        "completed" or "cancelled" (a partial report - see test_project())."""
+        task = qa_task_store.get(task_id)
+        return task.model_dump(mode="json")
+
+    @mcp.tool()
+    def stop_qa_task(task_id: str) -> dict:
+        """Requests cancellation of a running QA task. Cooperative, not
+        instant: an in-flight pytest run or LLM call already in progress
+        finishes normally, but the workflow stops before starting its NEXT
+        step and returns a partial QAReport (verdict="CANCELLED")."""
+        task = qa_task_store.request_cancel(task_id)
+        return task.model_dump(mode="json")
 
     # --- Step 4: Bug Investigation ---
 

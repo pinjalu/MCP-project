@@ -10,7 +10,9 @@ for the fuller explanation of what this bridge does and why it's needed
 
 import asyncio
 import json
+import logging
 import time  # noqa: F401 - kept so `chat_bridge.time.sleep` stays monkeypatchable (see llm_client.py's docstring)
+from pathlib import Path
 
 import requests  # noqa: F401 - kept so `chat_bridge.requests.post` stays monkeypatchable (see llm_client.py's docstring)
 from mcp import ClientSession
@@ -18,23 +20,63 @@ from mcp import ClientSession
 from . import llm_client
 from .llm_client import (
     BASE_RETRY_DELAY_SECONDS,
-    DEFAULT_MODEL,
     MAX_429_RETRIES,
     MAX_RETRY_DELAY_SECONDS,
     OLLAMA_URL,
     _retry_delay_seconds,
 )
 
-# qwen2.5:3b (now the default, via llm_client.DEFAULT_MODEL - see that
-# module's comment for the full trade-off) previously looped calling the
-# same tool with identical arguments instead of answering, confirmed with a
-# live smoke test (chat_bridge's real tool-calling loop, not a mock), even
-# after an explicit system-prompt rule against repeat calls (still present
-# below). Watch for that behavior specifically on tool-heavy turns - if it
-# recurs, minimax-m3:cloud (better multi-tool reasoning, but rate-limited)
-# is the fallback, though switching back requires editing MODEL in
-# chat_with_mcp.py directly - there's no runtime override today.
+# Deliberately llm_client.CHAT_MODEL, NOT llm_client.DEFAULT_MODEL - see
+# llm_client.py's comment for the full story. qwen2.5:3b (DEFAULT_MODEL) was
+# tried here too and confirmed unreliable at multi-tool reasoning multiple
+# times; back to the cloud model for this loop specifically. qwen2.5:3b
+# stays the default for one-shot test-content generation
+# (llm_client.DEFAULT_MODEL), where a bad response gets validated/retried
+# rather than silently trusted.
+DEFAULT_MODEL = llm_client.CHAT_MODEL
 MAX_TOOL_HOPS = 12  # a safety cap on chained tool calls per user turn
+
+# --- debug logging: every turn, every hop, every tool call, to a file ---
+#
+# Built specifically because diagnosing model/tool-calling issues (wrong
+# tool picked, how many hops it took, how long each step took) was
+# previously only possible by eyeballing the browser UI or re-running curl
+# by hand - nothing was ever recorded anywhere for later review. This
+# writes one line per meaningful event (turn start/end, each hop, each tool
+# call with its arguments/result/duration) to a plain-text file, so a run
+# can be reviewed after the fact instead of only watched live.
+DEFAULT_LOG_PATH = Path(__file__).resolve().parent.parent.parent / "logs" / "chat_bridge.log"
+MAX_LOG_FIELD_CHARS = 500  # keep entries scannable - this is a debug trail, not a full data dump
+
+logger = logging.getLogger("mcp_project.chat_bridge")
+logger.setLevel(logging.INFO)
+
+
+def configure_logging(log_path: Path = DEFAULT_LOG_PATH) -> Path:
+    """Attaches a file handler to this module's logger - call once at
+    startup (web/app.py, scripts/chat_with_mcp.py). Idempotent: calling it
+    again with the same path does not add a second handler, so re-running
+    this in a test or a hot-reload doesn't duplicate every log line.
+    Returns the resolved path so the caller can tell the user where to look."""
+    log_path = Path(log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    already_attached = any(
+        isinstance(h, logging.FileHandler) and Path(h.baseFilename) == log_path.resolve() for h in logger.handlers
+    )
+    if not already_attached:
+        handler = logging.FileHandler(log_path, encoding="utf-8")
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
+        logger.addHandler(handler)
+    return log_path
+
+
+def _log_field(value) -> str:
+    """Renders a value (dict, string, whatever) as a single truncated line
+    safe to embed in a log message - dicts as compact JSON, long text cut
+    off with a marker rather than dumped in full."""
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = text.replace("\n", " ")
+    return text if len(text) <= MAX_LOG_FIELD_CHARS else text[:MAX_LOG_FIELD_CHARS] + "...(truncated)"
 
 SYSTEM_PROMPT = (
     "You are a coding assistant with access to tools for investigating software "
@@ -43,7 +85,14 @@ SYSTEM_PROMPT = (
     "and a unified cross-domain investigate() tool. If the user hasn't registered "
     "a project yet, call register_project first with whatever they give you - a "
     "local folder path or a GitHub/GitLab/Bitbucket repository URL both work "
-    "directly, a URL is cloned automatically before anything else runs. "
+    "directly, a URL is cloned automatically before anything else runs. RULE: "
+    "if the message is just a path/URL plus a word like 'register', 'registry', "
+    "or 'add' (e.g. 'registry this project:-https://github.com/x/y' or "
+    "'D:\\foo add this project'), that ALWAYS means call register_project with "
+    "that exact path/URL, immediately, with no other tool call first - never "
+    "github_write_file, github_create_issue, or any other GitHub tool, which "
+    "are for modifying a repo that's already registered, not for registering "
+    "one. "
     "You can also send messages on Slack and Microsoft Teams: use "
     "send_slack_message/send_teams_message directly (target is a channel name "
     "like '#general', a 'Team/Channel' pair for Teams, or a person's name to "
@@ -144,16 +193,28 @@ async def run_chat_turn(
     returns (final_reply_text, tool_call_events). Mutates `messages` in
     place (appends the whole exchange), so the caller owns persisting
     conversation history across turns."""
+    turn_start = time.monotonic()
     messages.append({"role": "user", "content": user_input})
     tool_events: list[dict] = []
+    logger.info("TURN START model=%s tools_offered=%d user_input=%s", model, len(ollama_tools), _log_field(user_input))
 
-    for _ in range(MAX_TOOL_HOPS):
+    for hop in range(1, MAX_TOOL_HOPS + 1):
+        hop_start = time.monotonic()
         assistant_message = await ask_ollama(messages, ollama_tools, model=model)
+        hop_seconds = round(time.monotonic() - hop_start, 2)
         messages.append(assistant_message)
 
         tool_calls = assistant_message.get("tool_calls") or []
         if not tool_calls:
+            total_seconds = round(time.monotonic() - turn_start, 2)
+            logger.info(
+                "TURN END hops_used=%d/%d tools_called=%d tool_sequence=%s total_seconds=%s last_hop_seconds=%s reply_chars=%d",
+                hop, MAX_TOOL_HOPS, len(tool_events), [e["name"] for e in tool_events], total_seconds, hop_seconds,
+                len(assistant_message.get("content", "") or ""),
+            )
             return assistant_message.get("content", ""), tool_events
+
+        logger.info("HOP %d/%d ask_ollama_seconds=%s tool_calls_returned=%d", hop, MAX_TOOL_HOPS, hop_seconds, len(tool_calls))
 
         for call in tool_calls:
             fn = call["function"]
@@ -161,8 +222,20 @@ async def run_chat_turn(
             arguments = fn.get("arguments") or {}
             if isinstance(arguments, str):  # some models emit a JSON string instead of an object
                 arguments = json.loads(arguments)
+            tool_start = time.monotonic()
             result_text = await call_mcp_tool(session, name, arguments)
+            tool_seconds = round(time.monotonic() - tool_start, 2)
+            status = "ERROR" if result_text.startswith("ERROR") else "OK"
+            logger.info(
+                "  TOOL name=%s status=%s seconds=%s args=%s result=%s",
+                name, status, tool_seconds, _log_field(arguments), _log_field(result_text),
+            )
             tool_events.append({"name": name, "arguments": arguments, "result": result_text})
             messages.append({"role": "tool", "content": result_text, "name": name})
 
+    total_seconds = round(time.monotonic() - turn_start, 2)
+    logger.warning(
+        "TURN STOPPED (too many chained tool calls) hops_used=%d/%d tools_called=%d tool_sequence=%s total_seconds=%s",
+        MAX_TOOL_HOPS, MAX_TOOL_HOPS, len(tool_events), [e["name"] for e in tool_events], total_seconds,
+    )
     return "(stopped after too many chained tool calls)", tool_events

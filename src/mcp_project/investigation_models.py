@@ -21,9 +21,11 @@ scenarios that can't happen" judgment call this project has made
 consistently since Step 1.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from .time_utils import IST
 
 from .evidence import Evidence
 from .investigation_graph import InvestigationGraph
@@ -84,8 +86,8 @@ class Investigation(BaseModel):
     confidence: str = "unknown"
     unknowns: list[Unknown] = Field(default_factory=list)
     conclusion: Conclusion | None = None
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(IST))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(IST))
 
 
 class InvestigationNotFoundError(Exception):

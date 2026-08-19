@@ -8,9 +8,11 @@ framework - a plain `status` string, updated as each stage of the
 investigation runs, is enough for what this needs.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from .time_utils import IST
 
 # Investigation lifecycle, in order. Not enforced by a state machine -
 # bug_service.py simply sets `status` to the right value as it completes
@@ -84,7 +86,7 @@ class BugInvestigation(BaseModel):
     timestamp: str | None = None
     environment: str | None = None
     status: str = "created"
-    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    created_at: datetime = Field(default_factory=lambda: datetime.now(IST))
 
     context: dict | None = None
     related_code: list[dict] | None = None

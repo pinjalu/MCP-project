@@ -11,9 +11,11 @@ THIS server actually executed and stored. We never invent or backfill
 history we don't have.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from .time_utils import IST
 
 
 class TestCaseResult(BaseModel):
@@ -50,7 +52,7 @@ class TestRun(BaseModel):
     stdout: str = ""
     stderr: str = ""
     commit: str | None = None
-    timestamp: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    timestamp: datetime = Field(default_factory=lambda: datetime.now(IST))
     cases: list[TestCaseResult] = Field(default_factory=list)
     environment_setup: dict | None = Field(
         default=None,

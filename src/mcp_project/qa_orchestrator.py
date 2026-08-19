@@ -13,12 +13,16 @@ nothing is asserted without evidence behind it.
 
 import time
 from pathlib import Path
+from typing import Callable
 
 from . import llm_client, test_discovery, test_gap_analysis, test_generation, test_service
 from .qa_models import QAReport
 from .test_history import TestRunStore
 
 DEFAULT_MAX_GENERATED_TESTS = 10
+
+_NO_OP_PROGRESS: Callable[[str], None] = lambda msg: None  # noqa: E731
+_NEVER_CANCEL: Callable[[], bool] = lambda: False  # noqa: E731
 
 
 def run_qa_workflow(
@@ -30,24 +34,65 @@ def run_qa_workflow(
     dry_run: bool = False,
     timeout: int = 60,
     model: str = llm_client.DEFAULT_MODEL,
+    progress: Callable[[str], None] = _NO_OP_PROGRESS,
+    should_cancel: Callable[[], bool] = _NEVER_CANCEL,
 ) -> QAReport:
+    """progress(message) is called at each meaningful step - built for the
+    "Run Tests" web panel to show live status instead of one opaque wait.
+    should_cancel() is checked between steps (never mid-subprocess-call -
+    an in-flight pytest run or LLM call can't be interrupted cleanly, only
+    the NEXT one can be skipped) - a cancelled run still returns a real
+    QAReport (verdict="CANCELLED") reflecting whatever completed, never a
+    bare exception."""
     start = time.monotonic()
     notes: list[str] = []
+    framework = None
+    discovery = {"confidence": None, "evidence": [], "tests_detected": False, "test_files": []}
+    existing_run = None
+    gap_report = {"tested_count": 0, "untested_count": 0, "gaps": []}
+    generated_tests: list[dict] = []
+    coverage = None
 
+    def _report(verdict_override: str | None = None) -> QAReport:
+        regression_changed_files = sorted({g["file"] for g in gap_report["gaps"] if g.get("regression_risk")})
+        verdict = verdict_override or _verdict(existing_run, generated_tests, gap_report)
+        return QAReport(
+            project_id=project_id, framework=framework, framework_confidence=discovery.get("confidence"),
+            framework_evidence=discovery.get("evidence", []), tests_detected=discovery["tests_detected"],
+            existing_test_files=len(discovery["test_files"]), existing_run=existing_run,
+            tested_function_count=gap_report["tested_count"], untested_function_count=gap_report["untested_count"],
+            gaps=gap_report["gaps"], generated_tests=generated_tests, coverage=coverage,
+            regression_changed_files=regression_changed_files, verdict=verdict,
+            recommendations=_recommendations(gap_report, generated_tests, coverage),
+            duration=round(time.monotonic() - start, 2), notes=notes,
+        )
+
+    progress("Detecting test framework...")
     discovery = test_discovery.discover_tests(root)
     framework = discovery["framework"]
+    progress(f"Framework: {framework or 'none detected'} (confidence: {discovery.get('confidence') or 'n/a'})")
 
-    existing_run = None
+    if should_cancel():
+        notes.append("cancelled after framework detection")
+        return _report("CANCELLED")
+
     if discovery["tests_detected"]:
+        progress("Running existing tests...")
         existing_run = test_service.run_suite(root, project_id, store, timeout=timeout)
+        progress(f"Existing tests: {existing_run['passed']} passed, {existing_run['failed']} failed, {existing_run['skipped']} skipped")
     else:
         notes.append("no existing tests were found for this project")
 
+    if should_cancel():
+        notes.append("cancelled after running existing tests")
+        return _report("CANCELLED")
+
+    progress("Analyzing source code for test gaps...")
     if framework == "Jest":
-        gap_report = {"tested_count": 0, "untested_count": 0, "gaps": []}
         notes.append("gap analysis currently covers Python source only - JS/TS gap analysis is out of scope")
     else:
         gap_report = test_gap_analysis.analyze_gaps(root)
+    progress(f"{gap_report['tested_count']} function(s) covered, {gap_report['untested_count']} untested")
 
     # discover_tests() only assigns a framework once test FILES already
     # exist by naming convention - a project with real source but ZERO
@@ -70,7 +115,10 @@ def run_qa_workflow(
     if framework is None:
         notes.append("no test framework configuration found yet - defaulting to pytest for generated tests")
 
-    generated_tests: list[dict] = []
+    if should_cancel():
+        notes.append("cancelled after gap analysis")
+        return _report("CANCELLED")
+
     if dry_run:
         notes.append("dry_run=True - analysis only, no tests were generated or executed")
     elif generate_missing_tests and gap_report["gaps"]:
@@ -88,17 +136,27 @@ def run_qa_workflow(
         low_priority_count = sum(1 for g in gap_report["gaps"] if g["priority"] == "low")
         if low_priority_count:
             notes.append(f"{low_priority_count} low-priority gap(s) (e.g. trivial getters) were not generated - not worth an LLM call")
-        for gap in candidates:
+
+        for i, gap in enumerate(candidates, start=1):
+            if should_cancel():
+                notes.append(f"cancelled before generating test {i}/{len(candidates)}")
+                return _report("CANCELLED")
+            progress(f"Generating test {i}/{len(candidates)} for {gap['name']}...")
             try:
                 outcome = test_generation.generate_validate_and_run(
                     root, project_id, store, gap, generation_framework, model=model, timeout=timeout
                 )
                 generated_tests.append({"gap_name": gap["name"], **outcome})
+                progress(f"Test {i}/{len(candidates)} ({gap['name']}): {outcome.get('status')}")
             except Exception as e:  # an LLM/network failure shouldn't abort the whole report
                 generated_tests.append({"gap_name": gap["name"], "status": "generation_failed", "error": str(e)})
+                progress(f"Test {i}/{len(candidates)} ({gap['name']}): generation failed - {e}")
 
-    coverage = None
     if not dry_run and generation_framework in ("pytest", "unittest"):
+        if should_cancel():
+            notes.append("cancelled before coverage measurement")
+            return _report("CANCELLED")
+        progress("Measuring coverage...")
         try:
             coverage_run = test_service.run_suite(root, project_id, store, timeout=timeout, measure_coverage=True)
             coverage = coverage_run.get("coverage")
@@ -107,30 +165,9 @@ def run_qa_workflow(
         if coverage is None:
             notes.append("coverage measurement was not available for this run (pytest-cov not installed, or nothing to install into)")
 
-    regression_changed_files = sorted({g["file"] for g in gap_report["gaps"] if g.get("regression_risk")})
-
-    verdict = _verdict(existing_run, generated_tests, gap_report)
-    recommendations = _recommendations(gap_report, generated_tests, coverage)
-
-    return QAReport(
-        project_id=project_id,
-        framework=framework,
-        framework_confidence=discovery.get("confidence"),
-        framework_evidence=discovery.get("evidence", []),
-        tests_detected=discovery["tests_detected"],
-        existing_test_files=len(discovery["test_files"]),
-        existing_run=existing_run,
-        tested_function_count=gap_report["tested_count"],
-        untested_function_count=gap_report["untested_count"],
-        gaps=gap_report["gaps"],
-        generated_tests=generated_tests,
-        coverage=coverage,
-        regression_changed_files=regression_changed_files,
-        verdict=verdict,
-        recommendations=recommendations,
-        duration=round(time.monotonic() - start, 2),
-        notes=notes,
-    )
+    report = _report()
+    progress(f"Done. Verdict: {report.verdict}")
+    return report
 
 
 def _verdict(existing_run: dict | None, generated_tests: list[dict], gap_report: dict) -> str:

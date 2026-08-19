@@ -1,8 +1,10 @@
 """Pydantic models for the project management layer."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 
 from pydantic import BaseModel, Field
+
+from .time_utils import IST
 
 
 class Project(BaseModel):
@@ -21,8 +23,8 @@ class Project(BaseModel):
         description="Absolute, normalized filesystem path to the project root.",
     )
     registered_at: datetime = Field(
-        default_factory=lambda: datetime.now(timezone.utc),
-        description="UTC timestamp when the project was registered.",
+        default_factory=lambda: datetime.now(IST),
+        description="IST timestamp when the project was registered.",
     )
 
 

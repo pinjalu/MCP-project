@@ -70,6 +70,9 @@ def _preflight_check_ollama() -> None:
 async def main() -> None:
     _preflight_check_ollama()
 
+    log_path = chat_bridge.configure_logging()
+    print(f"Chat debug log: {log_path}")
+
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     python_exe = os.path.join(project_root, ".venv", "Scripts", "python.exe")
     if not os.path.isfile(python_exe):

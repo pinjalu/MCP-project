@@ -27,10 +27,11 @@ import json
 import os
 import re
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from .log_provider import redact_tag_value
+from .time_utils import IST
 
 MAX_EXPERIMENTS = 100
 MAX_ARTIFACTS = 200
@@ -256,7 +257,7 @@ def _run_to_dict(run) -> dict:
 def _epoch_ms_to_iso(ms: int | None) -> str | None:
     if ms is None:
         return None
-    return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).isoformat()
+    return datetime.fromtimestamp(ms / 1000, tz=IST).isoformat()
 
 
 def _duration_seconds(start_ms, end_ms) -> float | None:

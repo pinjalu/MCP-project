@@ -252,13 +252,146 @@
     border-radius: 10px;
     font-size: 13px;
   }
+
+  #qa-toggle {
+    background: transparent;
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #qa-toggle:hover { background: var(--bubble-assistant); }
+
+  .qa-panel {
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    padding: 16px 20px;
+  }
+  .qa-panel[hidden] { display: none; }
+  .qa-panel-inner {
+    max-width: 760px;
+    margin: 0 auto;
+  }
+  .qa-panel h2 {
+    font-size: 14px;
+    margin: 0 0 12px;
+  }
+  .qa-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 12px;
+    align-items: center;
+    margin-bottom: 12px;
+  }
+  .qa-row label {
+    font-size: 12.5px;
+    color: var(--muted);
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .qa-row select, .qa-row input[type="number"] {
+    background: var(--bg);
+    color: var(--text);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    padding: 5px 8px;
+    font-size: 13px;
+    font-family: inherit;
+  }
+  .qa-row select { min-width: 220px; }
+  .qa-row input[type="number"] { width: 60px; }
+  .qa-actions { display: flex; gap: 8px; }
+  #qa-run, #qa-stop {
+    border: none;
+    border-radius: 8px;
+    padding: 7px 16px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  #qa-run { background: var(--accent); color: var(--accent-text); }
+  #qa-stop { background: var(--error); color: #ffffff; }
+  #qa-run:disabled, #qa-stop:disabled { opacity: 0.4; cursor: default; }
+
+  .qa-progress {
+    max-height: 200px;
+    overflow-y: auto;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 8px 10px;
+    font-family: ui-monospace, "SF Mono", Consolas, monospace;
+    font-size: 12px;
+    line-height: 1.6;
+    margin-top: 4px;
+  }
+  .qa-progress:empty { display: none; }
+  .qa-step { color: var(--muted); }
+  .qa-step:last-child { color: var(--text); }
+
+  .qa-result { margin-top: 12px; font-size: 13px; }
+  .qa-verdict {
+    display: inline-block;
+    font-weight: 700;
+    font-size: 12px;
+    letter-spacing: 0.02em;
+    padding: 3px 10px;
+    border-radius: 6px;
+    margin-bottom: 8px;
+  }
+  .qa-verdict-passing { background: rgba(34, 197, 94, 0.18); color: #16a34a; }
+  .qa-verdict-passing-with-known-gaps { background: rgba(234, 179, 8, 0.18); color: #a16207; }
+  .qa-verdict-partially-passing { background: rgba(234, 179, 8, 0.18); color: #a16207; }
+  .qa-verdict-cancelled, .qa-verdict-no-tests---analysis-only, .qa-verdict-no-supported-framework-detected {
+    background: rgba(107, 114, 128, 0.18); color: var(--muted);
+  }
+  .qa-stats {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 14px;
+    color: var(--muted);
+    font-size: 12.5px;
+    margin-bottom: 6px;
+  }
+  .qa-recs {
+    margin: 6px 0 0;
+    padding-left: 18px;
+    font-size: 12.5px;
+    color: var(--muted);
+  }
+  .qa-recs li { margin: 2px 0; }
 </style>
 </head>
 <body>
   <header>
     <h1>MCP Project Chat</h1>
-    <div id="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+    <div style="display:flex; align-items:center; gap:12px;">
+      <button id="qa-toggle">Run Tests</button>
+      <div id="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
+    </div>
   </header>
+
+  <div id="qa-panel" class="qa-panel" hidden>
+    <div class="qa-panel-inner">
+      <h2>Run Tests</h2>
+      <div class="qa-row">
+        <label>Project <select id="qa-project"></select></label>
+        <label><input type="checkbox" id="qa-generate" checked /> Generate missing tests</label>
+        <label>Max generated <input type="number" id="qa-max" value="10" min="0" /></label>
+        <label><input type="checkbox" id="qa-dry-run" /> Dry run (analysis only)</label>
+      </div>
+      <div class="qa-actions">
+        <button id="qa-run">Run</button>
+        <button id="qa-stop" disabled>Stop</button>
+      </div>
+      <div id="qa-progress" class="qa-progress"></div>
+      <div id="qa-result" class="qa-result"></div>
+    </div>
+  </div>
 
   <main><div id="thread"></div></main>
 
@@ -521,6 +654,158 @@ input.addEventListener('input', () => {
 
 refreshStatus();
 input.focus();
+
+// --- Run Tests panel: a direct tool call, no chat/LLM involved - see
+// web/app.py's _call_tool docstring for why that's deliberate. Polls
+// get_qa_task_status every 1.2s for live progress and supports stopping a
+// run in flight via stop_qa_task (cooperative - finishes the current step,
+// then stops before the next one; see qa_orchestrator.py). ---
+const qaToggleBtn = document.getElementById('qa-toggle');
+const qaPanel = document.getElementById('qa-panel');
+const qaProjectSelect = document.getElementById('qa-project');
+const qaGenerateCheckbox = document.getElementById('qa-generate');
+const qaMaxInput = document.getElementById('qa-max');
+const qaDryRunCheckbox = document.getElementById('qa-dry-run');
+const qaRunBtn = document.getElementById('qa-run');
+const qaStopBtn = document.getElementById('qa-stop');
+const qaProgressEl = document.getElementById('qa-progress');
+const qaResultEl = document.getElementById('qa-result');
+
+let qaPollTimer = null;
+let qaCurrentTaskId = null;
+
+async function qaLoadProjects() {
+  qaProjectSelect.innerHTML = '<option value="">Loading…</option>';
+  try {
+    const res = await fetch('/api/projects');
+    const projects = await res.json();
+    if (!projects.length) {
+      qaProjectSelect.innerHTML = '<option value="">No projects registered yet</option>';
+      return;
+    }
+    qaProjectSelect.innerHTML = '';
+    projects.forEach(p => {
+      const opt = document.createElement('option');
+      opt.value = p.project_id;
+      opt.textContent = `${p.name} (${p.project_id})`;
+      qaProjectSelect.appendChild(opt);
+    });
+  } catch (e) {
+    qaProjectSelect.innerHTML = '<option value="">Could not load projects</option>';
+  }
+}
+
+qaToggleBtn.addEventListener('click', () => {
+  qaPanel.hidden = !qaPanel.hidden;
+  if (!qaPanel.hidden) qaLoadProjects();
+});
+
+function qaAddStep(text) {
+  const line = document.createElement('div');
+  line.className = 'qa-step';
+  line.textContent = text;
+  qaProgressEl.appendChild(line);
+  qaProgressEl.scrollTop = qaProgressEl.scrollHeight;
+}
+
+function qaVerdictClass(verdict) {
+  return 'qa-verdict-' + (verdict || '').toLowerCase().replace(/[^a-z0-9]+/g, '-');
+}
+
+function qaRenderResult(result) {
+  if (!result) { qaResultEl.innerHTML = ''; return; }
+  const generated = result.generated_tests || [];
+  qaResultEl.innerHTML = `
+    <div class="qa-verdict ${qaVerdictClass(result.verdict)}">${escapeHtml(result.verdict || '')}</div>
+    <div class="qa-stats">
+      <span>Framework: ${escapeHtml(result.framework || 'none')}</span>
+      <span>Untested: ${result.untested_function_count}</span>
+      <span>Generated: ${generated.length}</span>
+      <span>Coverage: ${result.coverage ? result.coverage.line_coverage_percent + '%' : 'n/a'}</span>
+    </div>
+    ${(result.recommendations || []).length
+      ? '<ul class="qa-recs">' + result.recommendations.map(r => '<li>' + escapeHtml(r) + '</li>').join('') + '</ul>'
+      : ''}
+  `;
+}
+
+function qaStopPolling() {
+  if (qaPollTimer) { clearInterval(qaPollTimer); qaPollTimer = null; }
+  qaRunBtn.disabled = false;
+  qaStopBtn.disabled = true;
+}
+
+async function qaPoll() {
+  if (!qaCurrentTaskId) return;
+  try {
+    const res = await fetch(`/api/qa/${qaCurrentTaskId}`);
+    if (!res.ok) throw new Error('status check failed');
+    const task = await res.json();
+
+    while (qaProgressEl.children.length < task.steps.length) {
+      qaAddStep(task.steps[qaProgressEl.children.length]);
+    }
+
+    if (task.status !== 'running') {
+      qaStopPolling();
+      if (task.status === 'failed') {
+        qaAddStep(`ERROR: ${task.error}`);
+      } else {
+        qaRenderResult(task.result);
+      }
+    }
+  } catch (e) {
+    qaAddStep('Lost connection while polling status: ' + e.message);
+    qaStopPolling();
+  }
+}
+
+qaRunBtn.addEventListener('click', async () => {
+  const projectId = qaProjectSelect.value;
+  if (!projectId) return;
+
+  qaProgressEl.innerHTML = '';
+  qaResultEl.innerHTML = '';
+  qaRunBtn.disabled = true;
+  qaStopBtn.disabled = false;
+
+  try {
+    const res = await fetch('/api/qa/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        project_id: projectId,
+        generate_missing_tests: qaGenerateCheckbox.checked,
+        max_generated_tests: parseInt(qaMaxInput.value, 10) || 0,
+        dry_run: qaDryRunCheckbox.checked,
+      }),
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({ detail: res.statusText }));
+      qaAddStep('Failed to start: ' + (err.detail || 'unknown error'));
+      qaStopPolling();
+      return;
+    }
+    const data = await res.json();
+    qaCurrentTaskId = data.task_id;
+    qaPollTimer = setInterval(qaPoll, 1200);
+    qaPoll();
+  } catch (e) {
+    qaAddStep('Could not reach the server: ' + e.message);
+    qaStopPolling();
+  }
+});
+
+qaStopBtn.addEventListener('click', async () => {
+  if (!qaCurrentTaskId) return;
+  qaStopBtn.disabled = true;
+  qaAddStep('Stop requested - finishing the current step, then stopping…');
+  try {
+    await fetch(`/api/qa/${qaCurrentTaskId}/stop`, { method: 'POST' });
+  } catch (e) {
+    qaAddStep('Could not send stop request: ' + e.message);
+  }
+});
 </script>
 </body>
 </html>

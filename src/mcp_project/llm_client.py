@@ -23,22 +23,24 @@ import time
 import requests
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
-# minimax-m3:cloud was the original default (better quality) but proxies
-# through Ollama's hosted service, which rate-limits (HTTP 429) - a real,
-# recurring problem in practice, not hypothetical. Switched to qwen2.5:3b
-# (local, never rate-limited) at the user's explicit request after hitting
-# that repeatedly. Known trade-off, not a free win: qwen2.5:3b previously
-# looped calling the same tool with identical arguments instead of
-# answering during chat_bridge's multi-tool-calling loop (see chat_bridge.py)
-# and is measurably less reliable at test-content generation too (observed
-# firsthand - fumbled markdown fences, then wrote an incorrect assertion on
-# retry). If either problem resurfaces: the test_project MCP tool takes a
-# model parameter per call (pass "minimax-m3:cloud" to opt back in there).
-# scripts/chat_with_mcp.py and web/app.py have NO override today - both are
-# hardcoded to this constant, so switching it back would require editing
-# MODEL in chat_with_mcp.py or adding a model field to web/app.py's
-# ChatRequest, not just a runtime flag.
+
+# DEFAULT_MODEL: one-shot CONTENT generation, no tool-calling involved
+# (llm_client.generate_text, used by test_project's test synthesis).
+# qwen2.5:3b is a good trade-off here specifically because that whole
+# pipeline validates/runs/self-corrects its output - a bad generation gets
+# caught, not silently trusted. Local, so it never hits the cloud rate
+# limit.
+#
+# CHAT_MODEL: the interactive tool-calling loop (chat_bridge.run_chat_turn,
+# used by scripts/chat_with_mcp.py and web/app.py). qwen2.5:3b was tried
+# here multiple times and confirmed unreliable at multi-tool reasoning
+# (looping on identical tool calls, picking github_write_file over
+# register_project for a plain registration request, empty replies on
+# GitHub-issue-creation requests) - back to minimax-m3:cloud, confirmed
+# live and working (no rate limit) as of the account/session troubleshooting
+# just before this.
 DEFAULT_MODEL = "qwen2.5:3b"
+CHAT_MODEL = "minimax-m3:cloud"
 
 # ":cloud" models proxy through Ollama's hosted service, which rate-limits
 # requests - a real 429 hit repeatedly in testing, not hypothetical. A
@@ -50,17 +52,37 @@ MAX_429_RETRIES = 3
 BASE_RETRY_DELAY_SECONDS = 1
 MAX_RETRY_DELAY_SECONDS = 30
 
+# A CPU-only local model (confirmed via `ollama ps` showing "100% CPU", no
+# GPU) processing the full tool schema (71 tools in this project) can
+# genuinely take minutes, not seconds - this isn't a hang, just slow
+# inference. 300s gives that realistic headroom before giving up.
+REQUEST_TIMEOUT_SECONDS = 300
+
 
 def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAULT_MODEL) -> dict:
     """Blocking. Returns the assistant message dict Ollama's /api/chat
     responds with (role/content/tool_calls)."""
+    payload = {"model": model, "messages": messages, "tools": tools, "stream": False}
+
     for attempt in range(MAX_429_RETRIES + 1):
         try:
-            response = requests.post(
-                OLLAMA_URL, json={"model": model, "messages": messages, "tools": tools, "stream": False}, timeout=180
-            )
+            response = requests.post(OLLAMA_URL, json=payload, timeout=REQUEST_TIMEOUT_SECONDS)
         except requests.exceptions.ConnectionError as e:
             raise ConnectionError(f"Could not reach Ollama at {OLLAMA_URL}. Is it running? (ollama serve). {e}") from e
+        except requests.exceptions.Timeout as e:
+            # A real, previously-unhandled bug: ReadTimeout is NOT a
+            # ConnectionError subclass in the `requests` library, so this
+            # used to propagate as a raw, uncaught exception all the way to
+            # the web UI, which rendered it as a silent "(no reply)" - no
+            # error shown, no clue what happened. Now it's an honest,
+            # explained ConnectionError like every other failure mode here.
+            raise ConnectionError(
+                f"Ollama didn't respond within {REQUEST_TIMEOUT_SECONDS}s for model '{model}' "
+                f"({len(tools)} tool(s) in context). This usually means slow CPU-only inference for a "
+                "model this size (check `ollama ps` - if it shows '100% CPU', there's no GPU acceleration "
+                "helping here), not a connectivity problem. Wait for the current request to finish before "
+                "retrying, or use a smaller/faster model if this keeps happening."
+            ) from e
 
         if response.status_code == 429 and attempt < MAX_429_RETRIES:
             time.sleep(_retry_delay_seconds(response, attempt))
@@ -69,8 +91,33 @@ def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAUL
             raise ConnectionError(_rate_limit_message(model))
         if response.status_code == 404:
             raise LookupError(f"Ollama doesn't recognize model '{model}'. Pull it with: ollama pull {model}")
-        response.raise_for_status()
+        if response.status_code >= 400:
+            # A real, confirmed bug (same class as the ReadTimeout one
+            # above): response.raise_for_status() raises a generic
+            # requests.exceptions.HTTPError that isn't caught anywhere up
+            # the stack (web/app.py only catches ConnectionError/LookupError),
+            # so it used to propagate as a raw 500 in the web UI - hiding
+            # Ollama's own, actually useful error message (e.g. "this model
+            # requires a subscription, upgrade for access: ...", the real
+            # cause of a confirmed 403 for a cloud model this account isn't
+            # subscribed to). Surface that message instead of hiding it.
+            raise ConnectionError(_http_error_message(model, response))
         return response.json()["message"]
+
+
+def _http_error_message(model: str, response: "requests.Response") -> str:
+    """Ollama returns a JSON {"error": "..."} body for most failures - a
+    real, confirmed case: glm-5.2:cloud returned 403 with body
+    {"error": "this model requires a subscription, upgrade for access:
+    https://ollama.com/upgrade"}. Falls back to raw response text if the
+    body isn't the expected JSON shape, so this never raises a LESS
+    informative error than what raise_for_status() would have given."""
+    try:
+        detail = response.json().get("error")
+    except (ValueError, AttributeError):
+        detail = None
+    detail = detail or response.text[:300] or "(no error detail in the response)"
+    return f"Ollama returned HTTP {response.status_code} for model '{model}': {detail}"
 
 
 def _rate_limit_message(model: str) -> str:

@@ -150,3 +150,64 @@ def test_recommendations_flag_remaining_high_priority_gaps(tmp_path):
     report = _run(tmp_path, generate_missing_tests=False)
 
     assert any("high-priority" in r for r in report.recommendations)
+
+
+# --- progress reporting and cancellation ---
+
+
+def test_progress_callback_reports_each_stage(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    messages = []
+
+    _run(tmp_path, generate_missing_tests=False, progress=messages.append)
+
+    joined = " | ".join(messages)
+    assert "Detecting test framework" in joined
+    assert "Running existing tests" in joined
+    assert "Analyzing source code for test gaps" in joined
+    assert "Done. Verdict:" in joined
+
+
+def test_progress_callback_reports_generation_step_count(tmp_path, monkeypatch):
+    (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n")
+    monkeypatch.setattr(test_generation.llm_client, "generate_text", lambda *a, **k: "def test_login():\n    assert True\n")
+    messages = []
+
+    _run(tmp_path, progress=messages.append)
+
+    assert any("Generating test 1/1 for login" in m for m in messages)
+
+
+def test_cancel_before_running_existing_tests_returns_cancelled_verdict(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+
+    report = _run(tmp_path, should_cancel=lambda: True)
+
+    assert report.verdict == "CANCELLED"
+    assert report.existing_run is None
+    assert any("cancelled" in n for n in report.notes)
+
+
+def test_cancel_stops_before_generating_further_tests(tmp_path, monkeypatch):
+    (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n\n\ndef logout(a):\n    pass\n")
+    monkeypatch.setattr(test_generation.llm_client, "generate_text", lambda *a, **k: "def test_x():\n    assert True\n")
+
+    calls = {"n": 0}
+
+    def _cancel_after_first_check():
+        calls["n"] += 1
+        return calls["n"] > 3  # let framework detection/existing-tests/gap-analysis checks pass, then cancel
+
+    report = _run(tmp_path, should_cancel=_cancel_after_first_check)
+
+    assert report.verdict == "CANCELLED"
+    assert report.generated_tests == []
+    assert any("cancelled before generating test" in n for n in report.notes)
+
+
+def test_not_cancelled_run_never_reports_cancelled_verdict(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+
+    report = _run(tmp_path, generate_missing_tests=False, should_cancel=lambda: False)
+
+    assert report.verdict != "CANCELLED"

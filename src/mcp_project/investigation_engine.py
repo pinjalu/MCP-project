@@ -11,7 +11,7 @@ and record that fallback as an Unknown in the result, rather than
 returning an empty investigation.
 """
 
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
 
 from .bug_models import BugInvestigationStore
@@ -21,6 +21,7 @@ from .investigation_models import Conclusion, Finding, Investigation, Investigat
 from .investigators import BugInvestigator, InvestigatorResult, MLInvestigator, TestInvestigator
 from .registry import ProjectRegistry
 from .test_history import TestRunStore
+from .time_utils import IST
 
 _CONFIDENCE_ORDER = {"high": 0, "medium": 1, "low": 2, "unknown": 3}
 
@@ -118,7 +119,7 @@ class InvestigationEngine:
         investigation.conclusion = _build_conclusion(candidates, evidence)
         investigation.confidence = investigation.conclusion.confidence
         investigation.status = "completed"
-        investigation.updated_at = datetime.now(timezone.utc)
+        investigation.updated_at = datetime.now(IST)
         self.investigation_store.save(investigation)
         return investigation
 

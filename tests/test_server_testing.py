@@ -4,6 +4,7 @@ call_tool() path, and prove isolation/security for every risky tool."""
 
 import asyncio
 import json
+import time
 
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
@@ -27,6 +28,16 @@ def _register(mcp, path):
 
 def _new_server():
     return create_server(ProjectRegistry(), TestRunStore())
+
+
+def _wait_for_qa_task(mcp, task_id, timeout=30):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        payload = _payload(_call(mcp, "get_qa_task_status", {"task_id": task_id}))
+        if payload["status"] != "running":
+            return payload
+        time.sleep(0.05)
+    raise AssertionError(f"QA task {task_id} did not reach a terminal status within {timeout}s")
 
 
 # --- discovery ---
@@ -444,3 +455,69 @@ def test_test_project_tool_accepts_a_model_override_for_generation(tmp_path, mon
     _call(mcp, "test_project", {"project_id": project_id, "model": "qwen2.5:3b"})
 
     assert captured_models == ["qwen2.5:3b"]
+
+
+# --- background QA tasks: start_qa_task / get_qa_task_status / stop_qa_task ---
+
+
+def test_start_qa_task_tool_runs_in_background_and_completes(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+    assert "task_id" in start_payload
+
+    final = _wait_for_qa_task(mcp, start_payload["task_id"])
+
+    assert final["status"] == "completed"
+    assert final["result"]["tests_detected"] is True
+
+
+def test_start_qa_task_tool_reports_progress_steps_while_running(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+    final = _wait_for_qa_task(mcp, start_payload["task_id"])
+
+    assert any("Detecting test framework" in s for s in final["steps"])
+    assert any("Done. Verdict" in s for s in final["steps"])
+
+
+def test_get_qa_task_status_tool_rejects_unknown_task_id():
+    mcp = _new_server()
+    with pytest.raises(ToolError):
+        _call(mcp, "get_qa_task_status", {"task_id": "ghost"})
+
+
+def test_stop_qa_task_tool_sets_the_cancel_flag(tmp_path):
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+
+    stop_payload = _payload(_call(mcp, "stop_qa_task", {"task_id": start_payload["task_id"]}))
+
+    assert stop_payload["cancel_requested"] is True
+    _wait_for_qa_task(mcp, start_payload["task_id"])  # let the background thread finish before the test exits
+
+
+def test_stop_qa_task_tool_rejects_unknown_task_id():
+    mcp = _new_server()
+    with pytest.raises(ToolError):
+        _call(mcp, "stop_qa_task", {"task_id": "ghost"})
+
+
+def test_start_qa_task_tool_rejects_unknown_project_id():
+    mcp = _new_server()
+    with pytest.raises(ToolError):
+        _call(mcp, "start_qa_task", {"project_id": "ghost"})
+
+
+def test_start_qa_task_tool_rejects_negative_max_generated_tests(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    with pytest.raises(ToolError):
+        _call(mcp, "start_qa_task", {"project_id": project_id, "max_generated_tests": -1})
