@@ -105,7 +105,13 @@ async def _call_tool(name: str, arguments: dict) -> list:
 
 @app.get("/")
 async def index():
-    return FileResponse(STATIC_DIR / "index.html")
+    # This file gets edited often during development (most recently a full
+    # visual redesign) - without an explicit no-store, FileResponse's default
+    # Last-Modified/ETag headers still let browsers show a stale cached copy
+    # on an ordinary reload, which is exactly what happened once already.
+    # Local dev tool, single user - there's no caching benefit worth that
+    # confusion.
+    return FileResponse(STATIC_DIR / "index.html", headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/status")

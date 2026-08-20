@@ -121,3 +121,13 @@ def test_stop_qa_endpoint_unwraps_the_single_dict_result():
     result = asyncio.run(web_app.stop_qa("qa-task-1"))
 
     assert result == {"cancel_requested": True}
+
+
+def test_index_route_disables_caching():
+    """A real, confirmed bug: index.html is edited often during development
+    (most recently a full visual redesign), and without an explicit
+    no-store, the browser showed a stale cached copy on an ordinary reload
+    even though the server was serving the new file correctly."""
+    response = asyncio.run(web_app.index())
+
+    assert response.headers["cache-control"] == "no-store"
