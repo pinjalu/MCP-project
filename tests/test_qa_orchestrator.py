@@ -54,7 +54,7 @@ def test_no_existing_tests_generates_for_high_priority_gaps(tmp_path, monkeypatc
     (tmp_path / "auth.py").write_text("def login(username, password):\n    return True\n")
     monkeypatch.setattr(
         test_generation.llm_client, "generate_text",
-        lambda prompt, model=None: "from auth import login\n\n\ndef test_login():\n    assert login('a', 'b') is True\n",
+        lambda prompt, model=None, provider=None: "from auth import login\n\n\ndef test_login():\n    assert login('a', 'b') is True\n",
     )
 
     report = _run(tmp_path)
@@ -72,7 +72,7 @@ def test_max_generated_tests_caps_and_notes_the_skip(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         test_generation.llm_client, "generate_text",
-        lambda prompt, model=None: "def test_x():\n    assert True\n",
+        lambda prompt, model=None, provider=None: "def test_x():\n    assert True\n",
     )
 
     report = _run(tmp_path, max_generated_tests=1)
@@ -106,7 +106,7 @@ def test_medium_priority_gaps_are_still_generated_when_no_high_priority_gap_exis
     )
     monkeypatch.setattr(
         test_generation.llm_client, "generate_text",
-        lambda prompt, model=None: "from inventory import apply_discount\n\n\ndef test_apply_discount():\n    assert apply_discount(100, 10) == 90\n",
+        lambda prompt, model=None, provider=None: "from inventory import apply_discount\n\n\ndef test_apply_discount():\n    assert apply_discount(100, 10) == 90\n",
     )
 
     report = _run(tmp_path)
@@ -133,7 +133,7 @@ def test_model_parameter_is_passed_through_to_generation(tmp_path, monkeypatch):
     (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n")
     captured_models = []
 
-    def _fake_generate_text(prompt, model=None):
+    def _fake_generate_text(prompt, model=None, provider=None):
         captured_models.append(model)
         return "def test_x():\n    assert True\n"
 
@@ -142,6 +142,21 @@ def test_model_parameter_is_passed_through_to_generation(tmp_path, monkeypatch):
     _run(tmp_path, model="qwen2.5:3b")
 
     assert captured_models == ["qwen2.5:3b"]
+
+
+def test_provider_parameter_is_passed_through_to_generation(tmp_path, monkeypatch):
+    (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n")
+    captured_providers = []
+
+    def _fake_generate_text(prompt, model=None, provider=None):
+        captured_providers.append(provider)
+        return "def test_x():\n    assert True\n"
+
+    monkeypatch.setattr(test_generation.llm_client, "generate_text", _fake_generate_text)
+
+    _run(tmp_path, model="gpt-4o-mini", provider="openai")
+
+    assert captured_providers == ["openai"]
 
 
 def test_recommendations_flag_remaining_high_priority_gaps(tmp_path):

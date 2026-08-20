@@ -16,6 +16,7 @@ import asyncio
 import pytest
 from fastapi import HTTPException
 
+from mcp_project.qa_task_store import QATaskStore
 from web import app as web_app
 
 
@@ -107,6 +108,39 @@ def test_start_qa_endpoint_unwraps_the_single_dict_result():
     assert result == {"task_id": "qa-task-1"}
 
 
+def test_start_qa_endpoint_includes_provider_and_model_only_when_set():
+    captured = {}
+
+    class _CapturingSession:
+        async def call_tool(self, name, arguments):
+            captured["name"] = name
+            captured["arguments"] = arguments
+            return _FakeResult([_FakeBlock('{"task_id": "qa-task-1"}')])
+
+    web_app._state["session"] = _CapturingSession()
+
+    asyncio.run(web_app.start_qa(web_app.RunTestsRequest(project_id="proj-1", model="gpt-4o-mini", provider="openai")))
+
+    assert captured["arguments"]["model"] == "gpt-4o-mini"
+    assert captured["arguments"]["provider"] == "openai"
+
+
+def test_start_qa_endpoint_omits_provider_and_model_when_not_set():
+    captured = {}
+
+    class _CapturingSession:
+        async def call_tool(self, name, arguments):
+            captured["arguments"] = arguments
+            return _FakeResult([_FakeBlock('{"task_id": "qa-task-1"}')])
+
+    web_app._state["session"] = _CapturingSession()
+
+    asyncio.run(web_app.start_qa(web_app.RunTestsRequest(project_id="proj-1")))
+
+    assert "model" not in captured["arguments"]
+    assert "provider" not in captured["arguments"]
+
+
 def test_get_qa_status_endpoint_unwraps_the_single_dict_result():
     web_app._state["session"] = _FakeSession(_FakeResult([_FakeBlock('{"status": "running", "steps": []}')]))
 
@@ -121,6 +155,121 @@ def test_stop_qa_endpoint_unwraps_the_single_dict_result():
     result = asyncio.run(web_app.stop_qa("qa-task-1"))
 
     assert result == {"cancel_requested": True}
+
+
+# --- /api/chat/start + /api/chat/{task_id}: background chat turns, polled
+# for live progress (chat_bridge.run_chat_turn's progress callback) instead
+# of one opaque multi-minute request. A background asyncio.create_task()
+# only actually runs while ITS event loop keeps spinning, so every test
+# below drives start + poll inside ONE async scenario function passed to a
+# single asyncio.run() call - two SEPARATE asyncio.run() calls (as the QA
+# endpoint tests above use) would tear down the loop, and the task with it,
+# before the background work ever got a chance to execute. ---
+
+
+def test_start_chat_endpoint_raises_503_when_no_session_connected():
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(web_app.start_chat(web_app.ChatStartRequest(message="hi")))
+    assert exc_info.value.status_code == 503
+
+
+def test_get_chat_status_endpoint_raises_503_when_no_session_connected():
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(web_app.get_chat_status("chat-task-1"))
+    assert exc_info.value.status_code == 503
+
+
+def test_get_chat_status_endpoint_raises_404_for_unknown_task_id():
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(web_app.get_chat_status("ghost"))
+    assert exc_info.value.status_code == 404
+
+
+async def _run_chat_to_completion(message="hi", max_polls=200):
+    start_result = await web_app.start_chat(web_app.ChatStartRequest(message=message))
+    task_id = start_result["task_id"]
+    for _ in range(max_polls):
+        status = await web_app.get_chat_status(task_id)
+        if status["status"] != "running":
+            return status
+        await asyncio.sleep(0.01)
+    raise AssertionError(f"chat task {task_id} did not reach a terminal status in time")
+
+
+def test_start_chat_then_poll_reaches_completed_with_reply(monkeypatch):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        return {"role": "assistant", "content": "hello there"}
+
+    monkeypatch.setattr(web_app.chat_bridge, "ask_ollama", _fake_ask_ollama)
+    web_app._state["session"] = _FakeSession(_FakeResult([]))
+    web_app._state["ollama_tools"] = []
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    final = asyncio.run(_run_chat_to_completion())
+
+    assert final["status"] == "completed"
+    assert final["result"] == {"reply": "hello there", "tool_calls": []}
+
+
+def test_chat_task_steps_grow_across_polls_before_completion(monkeypatch):
+    """Proves progress events actually accumulate incrementally (visible
+    across multiple polls), not all dumped at once only once "completed" -
+    the entire point of moving off the old single-shot /api/chat."""
+    hop_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        hop_count["n"] += 1
+        await asyncio.sleep(0.05)
+        if hop_count["n"] == 1:
+            return {"role": "assistant", "tool_calls": [{"function": {"name": "register_project", "arguments": {"path": "/x"}}}]}
+        return {"role": "assistant", "content": "done"}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return '{"project_id": "x"}'
+
+    monkeypatch.setattr(web_app.chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(web_app.chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+    web_app._state["session"] = _FakeSession(_FakeResult([]))
+    web_app._state["ollama_tools"] = []
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    async def _scenario():
+        start_result = await web_app.start_chat(web_app.ChatStartRequest(message="register /x"))
+        task_id = start_result["task_id"]
+        seen_step_counts = set()
+        final = None
+        for _ in range(300):
+            status = await web_app.get_chat_status(task_id)
+            seen_step_counts.add(len(status["steps"]))
+            if status["status"] != "running":
+                final = status
+                break
+            await asyncio.sleep(0.01)
+        return seen_step_counts, final
+
+    seen_step_counts, final = asyncio.run(_scenario())
+
+    assert final is not None and final["status"] == "completed"
+    assert len(seen_step_counts) > 1  # observed a growing step count across multiple polls
+    assert final["steps"][0] == {"type": "thinking"}
+    assert final["result"]["tool_calls"][0]["name"] == "register_project"
+
+
+def test_start_chat_marks_the_task_failed_on_a_connection_error(monkeypatch):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        raise ConnectionError("ollama unreachable")
+
+    monkeypatch.setattr(web_app.chat_bridge, "ask_ollama", _fake_ask_ollama)
+    web_app._state["session"] = _FakeSession(_FakeResult([]))
+    web_app._state["ollama_tools"] = []
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    final = asyncio.run(_run_chat_to_completion())
+
+    assert final["status"] == "failed"
+    assert "ollama unreachable" in final["error"]
 
 
 def test_index_route_disables_caching():

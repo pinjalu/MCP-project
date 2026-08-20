@@ -6,6 +6,25 @@ import requests
 from mcp_project import chat_bridge, llm_client
 
 
+def test_mcp_server_env_forwards_the_openai_key_when_set(monkeypatch):
+    """The MCP SDK's stdio_client deliberately does NOT inherit the parent
+    process's full environment for the spawned mcp_project.server
+    subprocess (see mcp.client.stdio.get_default_environment) - so
+    OPENAI_API_KEY being set in the parent shell has no effect on that
+    subprocess unless explicitly forwarded here. Confirmed as the real
+    cause of "OPENAI_API_KEY is not set" errors from MCP-tool-routed calls
+    even with the key correctly set and visible in the same terminal."""
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-123")
+
+    assert chat_bridge.mcp_server_env() == {"OPENAI_API_KEY": "sk-test-123"}
+
+
+def test_mcp_server_env_is_empty_when_key_not_set(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+
+    assert chat_bridge.mcp_server_env() == {}
+
+
 def test_chat_model_matches_llm_client_chat_model():
     """chat_bridge.DEFAULT_MODEL is always llm_client.CHAT_MODEL, whatever
     that's currently set to - the two are meant to move together (this
@@ -19,6 +38,17 @@ def test_chat_model_matches_llm_client_chat_model():
     expected to resurface unmitigated. That's a known, accepted trade-off,
     not a bug this test should catch."""
     assert chat_bridge.DEFAULT_MODEL == llm_client.CHAT_MODEL
+
+
+def test_system_prompt_routes_generic_bug_asks_to_the_scan_task():
+    """A generic 'find bugs in this project' ask (no described symptom) must
+    route to start_bug_scan_task, not start_bug_investigation (which needs a
+    described symptom to correlate against tests/git/logs) and not manual
+    read_project_file calls (the exact behavior this tool replaced - see
+    code_review_scan.py's module docstring)."""
+    assert "start_bug_scan_task" in chat_bridge.SYSTEM_PROMPT
+    assert "start_bug_investigation" in chat_bridge.SYSTEM_PROMPT
+    assert "read_project_file file-by-file" in chat_bridge.SYSTEM_PROMPT
 
 
 class _FakeResponse:
@@ -64,7 +94,7 @@ def test_ask_ollama_succeeds_on_first_try(monkeypatch):
         chat_bridge.requests, "post", lambda *a, **k: _FakeResponse(200, {"message": {"role": "assistant", "content": "hi"}})
     )
 
-    result = chat_bridge.asyncio.run(chat_bridge.ask_ollama([], []))
+    result = chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], provider=llm_client.PROVIDER_OLLAMA))
 
     assert result == {"role": "assistant", "content": "hi"}
 
@@ -79,7 +109,7 @@ def test_ask_ollama_retries_on_429_then_succeeds(monkeypatch):
 
     monkeypatch.setattr(chat_bridge.requests, "post", _fake_post)
 
-    result = chat_bridge.asyncio.run(chat_bridge.ask_ollama([], []))
+    result = chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], provider=llm_client.PROVIDER_OLLAMA))
 
     assert result == {"role": "assistant", "content": "ok"}
     assert len(calls) == 3
@@ -92,20 +122,21 @@ def test_ask_ollama_raises_clear_error_after_exhausting_retries_for_local_model(
     monkeypatch.setattr(chat_bridge.requests, "post", lambda *a, **k: _FakeResponse(429))
 
     with pytest.raises(ConnectionError, match="overloaded") as exc_info:
-        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="qwen2.5:3b"))
+        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="qwen2.5:3b", provider=llm_client.PROVIDER_OLLAMA))
     assert "local model" in str(exc_info.value)
     assert not str(exc_info.value).startswith("Ollama's cloud service")
 
 
 def test_ask_ollama_raises_clear_error_after_exhausting_retries_for_cloud_model(monkeypatch):
-    """chat_bridge.DEFAULT_MODEL is the cloud model itself now (see
-    test_chat_and_generation_use_different_models_by_design), so this could
-    rely on the default - passes it explicitly anyway so the test still
-    means the same thing if that default ever changes again."""
+    """minimax-m3:cloud is an Ollama-hosted cloud-proxied model - passing
+    provider='ollama' explicitly here (the chat loop's default is OpenAI
+    now, see llm_client.CHAT_PROVIDER) since this test is specifically
+    about Ollama's own cloud-rate-limit message, not whatever the current
+    default provider happens to be."""
     monkeypatch.setattr(chat_bridge.requests, "post", lambda *a, **k: _FakeResponse(429))
 
     with pytest.raises(ConnectionError, match="rate-limiting"):
-        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="minimax-m3:cloud"))
+        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="minimax-m3:cloud", provider=llm_client.PROVIDER_OLLAMA))
 
 
 def test_ask_ollama_does_not_retry_on_non_429_errors(monkeypatch):
@@ -121,7 +152,7 @@ def test_ask_ollama_does_not_retry_on_non_429_errors(monkeypatch):
     monkeypatch.setattr(chat_bridge.requests, "post", _fake_post)
 
     with pytest.raises(ConnectionError, match="HTTP 500"):
-        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], []))
+        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], provider=llm_client.PROVIDER_OLLAMA))
 
     assert len(calls) == 1
 
@@ -130,7 +161,7 @@ def test_ask_ollama_raises_lookup_error_for_unknown_model(monkeypatch):
     monkeypatch.setattr(chat_bridge.requests, "post", lambda *a, **k: _FakeResponse(404))
 
     with pytest.raises(LookupError, match="ollama pull"):
-        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="nonexistent-model"))
+        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="nonexistent-model", provider=llm_client.PROVIDER_OLLAMA))
 
 
 def test_ask_ollama_raises_connection_error_when_ollama_unreachable(monkeypatch):
@@ -140,7 +171,7 @@ def test_ask_ollama_raises_connection_error_when_ollama_unreachable(monkeypatch)
     monkeypatch.setattr(chat_bridge.requests, "post", _fake_post)
 
     with pytest.raises(ConnectionError, match="ollama serve"):
-        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], []))
+        chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], provider=llm_client.PROVIDER_OLLAMA))
 
 
 def test_retry_delay_honors_retry_after_header():
@@ -214,7 +245,7 @@ def test_log_field_renders_dicts_as_compact_json():
 def test_run_chat_turn_logs_turn_start_hops_tool_calls_and_turn_end(monkeypatch, caplog):
     call_count = {"n": 0}
 
-    async def _fake_ask_ollama(messages, tools, model=None):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
         call_count["n"] += 1
         if call_count["n"] == 1:
             return {
@@ -238,17 +269,74 @@ def test_run_chat_turn_logs_turn_start_hops_tool_calls_and_turn_end(monkeypatch,
     assert [e["name"] for e in tool_events] == ["register_project"]
     assert "TURN START" in caplog.text
     assert "user_input=register /x" in caplog.text
-    assert "HOP 1/12" in caplog.text
+    assert f"HOP 1/{chat_bridge.MAX_TOOL_HOPS}" in caplog.text
     assert "TOOL name=register_project status=OK" in caplog.text
     assert "TURN END" in caplog.text
     assert "tools_called=1" in caplog.text
     assert "tool_sequence=['register_project']" in caplog.text
 
 
+# --- progress: structured events for live UI updates (web/app.py's background chat task) ---
+
+
+def test_run_chat_turn_emits_thinking_then_tool_call_events_in_order(monkeypatch):
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "register_project", "arguments": {"path": "/x"}}}],
+            }
+        return {"role": "assistant", "content": "Registered."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return '{"project_id": "x"}'
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+    events = []
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "register /x", progress=events.append))
+
+    assert [e["type"] for e in events] == ["thinking", "tool_call", "thinking"]
+    tool_call_event = events[1]
+    assert tool_call_event["name"] == "register_project"
+    assert tool_call_event["arguments"] == {"path": "/x"}
+    assert tool_call_event["result"] == '{"project_id": "x"}'
+
+
+def test_run_chat_turn_without_progress_argument_still_works(monkeypatch):
+    """The default is a no-op - every existing caller (scripts/chat_with_mcp.py,
+    every other test) needs zero changes."""
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        return {"role": "assistant", "content": "hi"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    reply, tool_events = chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "hello"))
+
+    assert reply == "hi"
+    assert tool_events == []
+
+
+def test_run_chat_turn_emits_one_thinking_event_per_hop_with_no_tool_calls(monkeypatch):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    events = []
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "hi", progress=events.append))
+
+    assert events == [{"type": "thinking"}]
+
+
 def test_run_chat_turn_logs_error_status_for_a_failed_tool_call(monkeypatch, caplog):
     call_count = {"n": 0}
 
-    async def _fake_ask_ollama(messages, tools, model=None):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
         call_count["n"] += 1
         if call_count["n"] == 1:
             return {"role": "assistant", "tool_calls": [{"function": {"name": "run_test", "arguments": {}}}]}
@@ -267,7 +355,7 @@ def test_run_chat_turn_logs_error_status_for_a_failed_tool_call(monkeypatch, cap
 
 
 def test_run_chat_turn_logs_when_it_stops_after_too_many_hops(monkeypatch, caplog):
-    async def _fake_ask_ollama(messages, tools, model=None):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
         return {"role": "assistant", "tool_calls": [{"function": {"name": "loop_forever", "arguments": {}}}]}
 
     async def _fake_call_mcp_tool(session, name, arguments):
@@ -297,7 +385,7 @@ def test_run_chat_turn_passes_the_full_tool_list_through_unfiltered(monkeypatch)
     ]
     captured_tools = []
 
-    async def _fake_ask_ollama(messages, tools, model=None):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
         captured_tools.append(tools)
         return {"role": "assistant", "content": "done"}
 
@@ -306,3 +394,102 @@ def test_run_chat_turn_passes_the_full_tool_list_through_unfiltered(monkeypatch)
     chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, all_tools, [], "register this project"))
 
     assert captured_tools[0] == all_tools
+
+
+# --- provider option (Ollama vs OpenAI) ---
+
+
+def test_ask_ollama_dispatches_to_openai_when_provider_is_openai(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-123")
+    monkeypatch.setattr(
+        chat_bridge.requests, "post",
+        lambda *a, **k: _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "hi from openai"}}]}),
+    )
+
+    result = chat_bridge.asyncio.run(chat_bridge.ask_ollama([], [], model="gpt-4o-mini", provider="openai"))
+
+    assert result == {"role": "assistant", "content": "hi from openai"}
+
+
+def test_run_chat_turn_passes_provider_through_to_ask_ollama(monkeypatch):
+    captured = {}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured["provider"] = provider
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "hi", provider="openai"))
+
+    assert captured["provider"] == "openai"
+
+
+def test_run_chat_turn_defaults_to_the_configured_chat_provider_when_omitted(monkeypatch):
+    """Whatever llm_client.CHAT_PROVIDER is currently set to (see its
+    comment for the history/why) - not hardcoded to either provider, so
+    this doesn't need updating every time that default changes again."""
+    captured = {}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured["provider"] = provider
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "hi"))
+
+    assert captured["provider"] == llm_client.CHAT_PROVIDER
+
+
+# --- tool_call_id (required by OpenAI's API, harmless extra field for Ollama) ---
+
+
+def test_run_chat_turn_includes_tool_call_id_when_the_call_carries_one(monkeypatch):
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"id": "call_abc123", "function": {"name": "register_project", "arguments": {"path": "/x"}}}],
+            }
+        return {"role": "assistant", "content": "Registered."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return '{"project_id": "x"}'
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    msgs = []
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], msgs, "register /x"))
+
+    tool_message = next(m for m in msgs if m["role"] == "tool")
+    assert tool_message["tool_call_id"] == "call_abc123"
+
+
+def test_run_chat_turn_omits_tool_call_id_when_the_call_has_none(monkeypatch):
+    """Ollama tool_calls in this codebase don't carry an "id" - must not
+    inject a literal None/missing key that could confuse a downstream
+    provider expecting the field to be absent entirely, not null."""
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {"role": "assistant", "tool_calls": [{"function": {"name": "register_project", "arguments": {"path": "/x"}}}]}
+        return {"role": "assistant", "content": "Registered."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return '{"project_id": "x"}'
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    msgs = []
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], msgs, "register /x"))
+
+    tool_message = next(m for m in msgs if m["role"] == "tool")
+    assert "tool_call_id" not in tool_message

@@ -207,7 +207,7 @@
     align-items: center;
     gap: 6px;
   }
-  .qa-row select, .qa-row input[type="number"] {
+  .qa-row select, .qa-row input[type="number"], .qa-row input[type="text"] {
     background: var(--ground);
     color: var(--ink);
     border: 1px solid var(--line);
@@ -219,6 +219,11 @@
   .qa-row select:focus, .qa-row input:focus { border-color: var(--accent); }
   .qa-row select { min-width: 230px; }
   .qa-row input[type="number"] { width: 58px; font-variant-numeric: tabular-nums; }
+  .qa-row input[type="text"] { width: 160px; font-family: var(--mono); }
+  .qa-hint {
+    font-size: 11px;
+    color: var(--ink-faint);
+  }
   .qa-row input[type="checkbox"] { accent-color: var(--accent); width: 14px; height: 14px; }
 
   .qa-actions { display: flex; gap: 8px; }
@@ -567,6 +572,14 @@
         <label>Max generated <input type="number" id="qa-max" value="10" min="0" /></label>
         <label><input type="checkbox" id="qa-dry-run" /> Dry run (analysis only)</label>
       </div>
+      <div class="qa-row">
+        <label>Provider <select id="qa-provider">
+          <option value="ollama" selected>Ollama (local)</option>
+          <option value="openai">OpenAI</option>
+        </select></label>
+        <label>Model <input type="text" id="qa-model" placeholder="provider default" /></label>
+      </div>
+      <div id="qa-provider-hint" class="qa-hint" hidden>Requires OPENAI_API_KEY to be set on the server, and a real OpenAI model name (e.g. gpt-4o-mini) in the Model field.</div>
       <div class="qa-actions">
         <button id="qa-run" type="button">Run</button>
         <button id="qa-stop" type="button" disabled>Stop</button>
@@ -665,31 +678,36 @@ function formatResult(text) {
   }
 }
 
-function addToolCalls(events) {
-  if (!events || !events.length) return;
-  const wrap = document.createElement('div');
-  wrap.className = 'row assistant';
-  const container = document.createElement('div');
-  container.className = 'tool-calls';
-  events.forEach(ev => {
-    const isError = typeof ev.result === 'string' && ev.result.startsWith('ERROR:');
-    const details = document.createElement('details');
-    details.className = 'tool-call' + (isError ? ' tool-call-error' : '');
-    const summary = document.createElement('summary');
-    const statusLabel = isError ? 'failed' : 'ok';
-    const argsText = formatArguments(ev.arguments);
-    summary.innerHTML =
-      `<span class="status ${isError ? 'error' : ''}">${statusLabel}</span>` +
-      `<span class="name">${escapeHtml(ev.name)}</span>` +
-      (argsText ? `<span class="args">${escapeHtml(argsText)}</span>` : '');
-    const pre = document.createElement('pre');
-    pre.textContent = formatResult(ev.result);
-    details.appendChild(summary);
-    details.appendChild(pre);
-    container.appendChild(details);
-  });
-  wrap.appendChild(container);
-  thread.appendChild(wrap);
+// currentToolCallsContainer holds the SAME .tool-calls element across every
+// tool-call card in one turn, so consecutive calls stack into one grouped
+// block (as before) even though they now arrive one at a time from polling
+// instead of all at once. Reset to null at the start of every send().
+let currentToolCallsContainer = null;
+
+function addOneToolCall(ev) {
+  if (!currentToolCallsContainer) {
+    const wrap = document.createElement('div');
+    wrap.className = 'row assistant';
+    currentToolCallsContainer = document.createElement('div');
+    currentToolCallsContainer.className = 'tool-calls';
+    wrap.appendChild(currentToolCallsContainer);
+    thread.appendChild(wrap);
+  }
+  const isError = typeof ev.result === 'string' && ev.result.startsWith('ERROR:');
+  const details = document.createElement('details');
+  details.className = 'tool-call' + (isError ? ' tool-call-error' : '');
+  const summary = document.createElement('summary');
+  const statusLabel = isError ? 'failed' : 'ok';
+  const argsText = formatArguments(ev.arguments);
+  summary.innerHTML =
+    `<span class="status ${isError ? 'error' : ''}">${statusLabel}</span>` +
+    `<span class="name">${escapeHtml(ev.name)}</span>` +
+    (argsText ? `<span class="args">${escapeHtml(argsText)}</span>` : '');
+  const pre = document.createElement('pre');
+  pre.textContent = formatResult(ev.result);
+  details.appendChild(summary);
+  details.appendChild(pre);
+  currentToolCallsContainer.appendChild(details);
   scrollToBottom();
 }
 
@@ -785,6 +803,21 @@ function addTyping() {
   return row;
 }
 
+// currentTypingRow tracks the live "thinking" indicator across poll ticks -
+// shown before each hop, hidden the moment that hop's tool call (or the
+// final reply) actually arrives, same live rhythm Claude Code's own CLI
+// shows for tool use instead of one static wait for the whole turn.
+let currentTypingRow = null;
+
+function showThinking() {
+  hideThinking();
+  currentTypingRow = addTyping();
+}
+
+function hideThinking() {
+  if (currentTypingRow) { currentTypingRow.remove(); currentTypingRow = null; }
+}
+
 function addErrorBanner(text) {
   const el = document.createElement('div');
   el.className = 'error-banner';
@@ -829,6 +862,18 @@ async function refreshStatus() {
   }
 }
 
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const CHAT_POLL_INTERVAL_MS = 1200; // same cadence as the Run Tests panel's own qaPoll
+
+// A chat turn now runs in the BACKGROUND (see web/app.py's /api/chat/start)
+// and can legitimately take minutes - e.g. a bug scan's
+// get_bug_scan_task_status(wait_seconds=280) call. Rather than one static
+// "thinking…" wait for the whole turn, this polls for live progress and
+// renders each step as it actually happens: a "thinking" event shows the
+// dots indicator, a "tool_call" event replaces it with that tool's card
+// immediately - the same live rhythm Claude Code's own CLI shows for tool
+// use, instead of everything appearing at once only once the whole turn
+// is done.
 async function send() {
   const text = input.value.trim();
   if (!text || busy) return;
@@ -838,30 +883,57 @@ async function send() {
   input.value = '';
   input.style.height = 'auto';
   addUserBubble(text);
-  const typingRow = addTyping();
+  currentToolCallsContainer = null;
+  showThinking();
 
   try {
-    const res = await apiFetch('/api/chat', {
+    const startRes = await apiFetch('/api/chat/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ session_id: sessionId, message: text }),
     });
-    typingRow.remove();
 
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({ detail: res.statusText }));
+    if (!startRes.ok) {
+      hideThinking();
+      const err = await startRes.json().catch(() => ({ detail: startRes.statusText }));
       addErrorBanner(err.detail || 'Something went wrong.');
       return;
     }
 
-    const data = await res.json();
-    sessionId = data.session_id;
+    const startData = await startRes.json();
+    sessionId = startData.session_id;
     localStorage.setItem('mcp_chat_session_id', sessionId);
 
-    addToolCalls(data.tool_calls);
-    addAssistantBubble(data.reply || '(no reply)');
+    let renderedStepCount = 0;
+    while (true) {
+      const res = await apiFetch(`/api/chat/${startData.task_id}`);
+      if (!res.ok) throw new Error('status check failed');
+      const task = await res.json();
+
+      while (renderedStepCount < task.steps.length) {
+        const event = task.steps[renderedStepCount++];
+        if (event.type === 'thinking') {
+          showThinking();
+        } else if (event.type === 'tool_call') {
+          hideThinking();
+          addOneToolCall(event);
+        }
+      }
+
+      if (task.status !== 'running') {
+        hideThinking();
+        if (task.status === 'failed') {
+          addErrorBanner(task.error || 'Something went wrong.');
+        } else {
+          addAssistantBubble((task.result && task.result.reply) || '(no reply)');
+        }
+        break;
+      }
+
+      await sleep(CHAT_POLL_INTERVAL_MS);
+    }
   } catch (e) {
-    typingRow.remove();
+    hideThinking();
     addErrorBanner('Could not reach the local server: ' + e.message);
   } finally {
     busy = false;
@@ -897,6 +969,9 @@ const qaProjectSelect = document.getElementById('qa-project');
 const qaGenerateCheckbox = document.getElementById('qa-generate');
 const qaMaxInput = document.getElementById('qa-max');
 const qaDryRunCheckbox = document.getElementById('qa-dry-run');
+const qaProviderSelect = document.getElementById('qa-provider');
+const qaModelInput = document.getElementById('qa-model');
+const qaProviderHint = document.getElementById('qa-provider-hint');
 const qaRunBtn = document.getElementById('qa-run');
 const qaStopBtn = document.getElementById('qa-stop');
 const qaProgressEl = document.getElementById('qa-progress');
@@ -930,6 +1005,10 @@ qaToggleBtn.addEventListener('click', () => {
   qaPanel.hidden = !qaPanel.hidden;
   qaToggleBtn.setAttribute('aria-expanded', String(!qaPanel.hidden));
   if (!qaPanel.hidden) qaLoadProjects();
+});
+
+qaProviderSelect.addEventListener('change', () => {
+  qaProviderHint.hidden = qaProviderSelect.value !== 'openai';
 });
 
 function qaAddStep(text) {
@@ -1010,6 +1089,8 @@ qaRunBtn.addEventListener('click', async () => {
         generate_missing_tests: qaGenerateCheckbox.checked,
         max_generated_tests: parseInt(qaMaxInput.value, 10) || 0,
         dry_run: qaDryRunCheckbox.checked,
+        provider: qaProviderSelect.value,
+        ...(qaModelInput.value.trim() ? { model: qaModelInput.value.trim() } : {}),
       }),
     });
     if (!res.ok) {

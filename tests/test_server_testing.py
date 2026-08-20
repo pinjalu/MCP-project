@@ -9,6 +9,8 @@ import time
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
+from mcp_project import server as server_module
+from mcp_project.qa_task_store import QATaskStore
 from mcp_project.registry import ProjectRegistry
 from mcp_project.server import create_server
 from mcp_project.test_history import TestRunStore
@@ -447,7 +449,7 @@ def test_test_project_tool_accepts_a_model_override_for_generation(tmp_path, mon
     captured_models = []
     monkeypatch.setattr(
         test_generation.llm_client, "generate_text",
-        lambda prompt, model=None: captured_models.append(model) or "def test_x():\n    assert True\n",
+        lambda prompt, model=None, provider=None: captured_models.append(model) or "def test_x():\n    assert True\n",
     )
     mcp = _new_server()
     project_id = _register(mcp, tmp_path)
@@ -455,6 +457,30 @@ def test_test_project_tool_accepts_a_model_override_for_generation(tmp_path, mon
     _call(mcp, "test_project", {"project_id": project_id, "model": "qwen2.5:3b"})
 
     assert captured_models == ["qwen2.5:3b"]
+
+
+def test_test_project_tool_accepts_a_provider_override_for_generation(tmp_path, monkeypatch):
+    from mcp_project import test_generation
+
+    (tmp_path / "auth.py").write_text("def login(a, b):\n    pass\n")
+    captured_providers = []
+    monkeypatch.setattr(
+        test_generation.llm_client, "generate_text",
+        lambda prompt, model=None, provider=None: captured_providers.append(provider) or "def test_x():\n    assert True\n",
+    )
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    _call(mcp, "test_project", {"project_id": project_id, "model": "gpt-4o-mini", "provider": "openai"})
+
+    assert captured_providers == ["openai"]
+
+
+def test_test_project_tool_rejects_an_unknown_provider(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    with pytest.raises(ToolError):
+        _call(mcp, "test_project", {"project_id": project_id, "provider": "anthropic"})
 
 
 # --- background QA tasks: start_qa_task / get_qa_task_status / stop_qa_task ---
@@ -492,6 +518,85 @@ def test_get_qa_task_status_tool_rejects_unknown_task_id():
         _call(mcp, "get_qa_task_status", {"task_id": "ghost"})
 
 
+def test_get_qa_task_status_tool_rejects_negative_wait_seconds(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+    _wait_for_qa_task(mcp, start_payload["task_id"])
+
+    with pytest.raises(ToolError):
+        _call(mcp, "get_qa_task_status", {"task_id": start_payload["task_id"], "wait_seconds": -1})
+
+
+def test_get_qa_task_status_tool_rejects_wait_seconds_over_the_max(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+    _wait_for_qa_task(mcp, start_payload["task_id"])
+
+    with pytest.raises(ToolError):
+        _call(mcp, "get_qa_task_status", {"task_id": start_payload["task_id"], "wait_seconds": 301})
+
+
+def test_get_qa_task_status_tool_with_wait_seconds_returns_an_already_completed_task_immediately(tmp_path):
+    """wait_seconds is a ceiling, not a fixed delay - an already-finished
+    task must come back right away, not after waiting the full window."""
+    (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    start_payload = _payload(_call(mcp, "start_qa_task", {"project_id": project_id, "dry_run": True}))
+    _wait_for_qa_task(mcp, start_payload["task_id"])
+
+    start = time.monotonic()
+    payload = _payload(_call(mcp, "get_qa_task_status", {"task_id": start_payload["task_id"], "wait_seconds": 50}))
+    elapsed = time.monotonic() - start
+
+    assert payload["status"] == "completed"
+    assert elapsed < 5
+
+
+# --- _get_task_status_with_wait: the shared blocking-poll helper, unit-tested directly ---
+
+
+def test_get_task_status_with_wait_returns_immediately_if_already_done():
+    store = QATaskStore()
+    task = store.create("proj")
+    store.mark_completed(task.task_id, {"verdict": "PASSING"})
+
+    result = server_module._get_task_status_with_wait(store, task.task_id, wait_seconds=50)
+
+    assert result["status"] == "completed"
+
+
+def test_get_task_status_with_wait_picks_up_a_completion_that_happens_during_the_wait(monkeypatch):
+    store = QATaskStore()
+    task = store.create("proj")
+
+    def _fake_sleep(seconds):
+        # simulates the background worker thread finishing the task while
+        # this function is "waiting" - completion happens between two
+        # store.get() calls inside the wait loop.
+        store.mark_completed(task.task_id, {"verdict": "PASSING"})
+
+    monkeypatch.setattr(server_module.time, "sleep", _fake_sleep)
+
+    result = server_module._get_task_status_with_wait(store, task.task_id, wait_seconds=50)
+
+    assert result["status"] == "completed"
+
+
+def test_get_task_status_with_wait_gives_up_honestly_once_the_ceiling_elapses():
+    """Never fabricates completion - a task that genuinely never finishes
+    within wait_seconds comes back as "running", not silently blocked
+    forever or falsely reported done."""
+    store = QATaskStore()
+    task = store.create("proj")  # never marked completed
+
+    result = server_module._get_task_status_with_wait(store, task.task_id, wait_seconds=1)
+
+    assert result["status"] == "running"
+
+
 def test_stop_qa_task_tool_sets_the_cancel_flag(tmp_path):
     (tmp_path / "test_sample.py").write_text("def test_ok():\n    assert True\n")
     mcp = _new_server()
@@ -521,3 +626,10 @@ def test_start_qa_task_tool_rejects_negative_max_generated_tests(tmp_path):
     project_id = _register(mcp, tmp_path)
     with pytest.raises(ToolError):
         _call(mcp, "start_qa_task", {"project_id": project_id, "max_generated_tests": -1})
+
+
+def test_start_qa_task_tool_rejects_an_unknown_provider(tmp_path):
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+    with pytest.raises(ToolError):
+        _call(mcp, "start_qa_task", {"project_id": project_id, "provider": "anthropic"})

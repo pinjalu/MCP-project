@@ -56,7 +56,14 @@ def build_prompt(gap: dict, source_snippet: str, style_sample: str | None, frame
 
 
 def generate_validate_and_run(
-    root: Path, project_id: str, store, gap: dict, framework: str, model: str = llm_client.DEFAULT_MODEL, timeout: int = 60
+    root: Path,
+    project_id: str,
+    store,
+    gap: dict,
+    framework: str,
+    model: str = llm_client.DEFAULT_MODEL,
+    provider: str = llm_client.PROVIDER_OLLAMA,
+    timeout: int = 60,
 ) -> dict:
     """The full generate -> validate -> run -> (self-correct once) loop for
     ONE gap. Returns {"path", "status", "attempts", "classification", "run_id"}."""
@@ -69,7 +76,7 @@ def generate_validate_and_run(
 
     for attempt in range(1, MAX_GENERATION_ATTEMPTS + 1):
         prompt = build_prompt(gap, source_snippet, style_sample, framework, feedback)
-        raw = llm_client.generate_text(prompt, model=model)
+        raw = llm_client.generate_text(prompt, model=model, provider=provider)
         content = _strip_fences(raw)
         test_authoring.write_test_file(root, path, content)
 

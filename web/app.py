@@ -20,6 +20,7 @@ Run:
 Then open http://localhost:8765 in a browser.
 """
 
+import asyncio
 import json
 import os
 import uuid
@@ -33,6 +34,7 @@ from mcp.client.stdio import stdio_client
 from pydantic import BaseModel
 
 from mcp_project import chat_bridge
+from mcp_project.qa_task_store import QATaskNotFoundError, QATaskStore
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PYTHON_EXE = os.path.join(PROJECT_ROOT, ".venv", "Scripts", "python.exe")
@@ -41,12 +43,19 @@ STATIC_DIR = Path(__file__).parent / "static"
 _state: dict = {}
 _conversations: dict[str, list[dict]] = {}
 
+# asyncio's own gotcha: a Task with no other reference can be garbage
+# collected mid-flight. Every task created by start_chat() below is added
+# here and removed via its own done-callback once it finishes.
+_background_tasks: set = set()
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     log_path = chat_bridge.configure_logging()
     print(f"Chat debug log: {log_path}")
-    params = StdioServerParameters(command=PYTHON_EXE, args=["-m", "mcp_project.server"], cwd=PROJECT_ROOT)
+    params = StdioServerParameters(
+        command=PYTHON_EXE, args=["-m", "mcp_project.server"], cwd=PROJECT_ROOT, env=chat_bridge.mcp_server_env()
+    )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -54,6 +63,14 @@ async def lifespan(app: FastAPI):
             _state["session"] = session
             _state["ollama_tools"] = chat_bridge.mcp_tools_to_ollama_format(tools)
             _state["tool_count"] = len(tools)
+            # A third QATaskStore instance (see qa_task_store.py's docstring
+            # on how generic its shape is) - lives directly in THIS process,
+            # unlike the QA/bug-scan stores which live inside the MCP server
+            # subprocess and are only reachable through _call_tool(). A chat
+            # turn is already native async code in this process (run_chat_turn
+            # is a coroutine sharing this same event loop/session), so no MCP
+            # round-trip is needed to track its background progress.
+            _state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
             yield
     _state.clear()
 
@@ -61,15 +78,9 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="MCP Project Chat", lifespan=lifespan)
 
 
-class ChatRequest(BaseModel):
+class ChatStartRequest(BaseModel):
     session_id: str | None = None
     message: str
-
-
-class ChatResponse(BaseModel):
-    session_id: str
-    reply: str
-    tool_calls: list[dict]
 
 
 class RunTestsRequest(BaseModel):
@@ -78,6 +89,7 @@ class RunTestsRequest(BaseModel):
     max_generated_tests: int = 10
     dry_run: bool = False
     model: str | None = None
+    provider: str | None = None
 
 
 async def _call_tool(name: str, arguments: dict) -> list:
@@ -124,20 +136,51 @@ async def status():
     }
 
 
-@app.post("/api/chat", response_model=ChatResponse)
-async def chat(req: ChatRequest):
+@app.post("/api/chat/start")
+async def start_chat(req: ChatStartRequest):
+    """Starts one chat turn in the BACKGROUND and returns immediately with
+    a task_id - a turn can legitimately block for minutes now (e.g. a bug
+    scan's get_bug_scan_task_status(wait_seconds=280) call), so making the
+    whole browser request wait for it, as the old single-shot /api/chat
+    did, left the UI showing one static "thinking…" animation with zero
+    visibility for that whole time - indistinguishable from a hang. Poll
+    get_chat_status(task_id) for live progress (a "thinking" event per hop,
+    a "tool_call" event per resolved tool call - see chat_bridge.run_chat_turn's
+    progress parameter) and the final reply/tool_calls once done."""
     if "session" not in _state:
         raise HTTPException(503, "The MCP server isn't connected yet - try again in a moment.")
 
     session_id = req.session_id or str(uuid.uuid4())
     messages = _conversations.setdefault(session_id, [{"role": "system", "content": chat_bridge.SYSTEM_PROMPT}])
+    chat_task_store: QATaskStore = _state["chat_task_store"]
+    task = chat_task_store.create(session_id)
 
+    async def _run_chat_turn_task() -> None:
+        try:
+            reply, tool_events = await chat_bridge.run_chat_turn(
+                _state["session"], _state["ollama_tools"], messages, req.message,
+                progress=lambda event: chat_task_store.append_step(task.task_id, event),
+            )
+            chat_task_store.mark_completed(task.task_id, {"reply": reply, "tool_calls": tool_events})
+        except Exception as e:  # a crash mid-turn must still be visible to the poller, not silently lost
+            chat_task_store.mark_failed(task.task_id, str(e))
+
+    bg_task = asyncio.create_task(_run_chat_turn_task())
+    _background_tasks.add(bg_task)
+    bg_task.add_done_callback(_background_tasks.discard)
+
+    return {"task_id": task.task_id, "session_id": session_id}
+
+
+@app.get("/api/chat/{task_id}")
+async def get_chat_status(task_id: str):
+    if "chat_task_store" not in _state:
+        raise HTTPException(503, "The MCP server isn't connected yet - try again in a moment.")
     try:
-        reply, tool_events = await chat_bridge.run_chat_turn(_state["session"], _state["ollama_tools"], messages, req.message)
-    except (ConnectionError, LookupError) as e:
-        raise HTTPException(502, str(e)) from e
-
-    return ChatResponse(session_id=session_id, reply=reply, tool_calls=tool_events)
+        task = _state["chat_task_store"].get(task_id)
+    except QATaskNotFoundError as e:
+        raise HTTPException(404, str(e)) from e
+    return task.model_dump(mode="json")
 
 
 @app.post("/api/reset")
@@ -163,6 +206,8 @@ async def start_qa(req: RunTestsRequest):
     }
     if req.model:
         arguments["model"] = req.model
+    if req.provider:
+        arguments["provider"] = req.provider
     results = await _call_tool("start_qa_task", arguments)
     return results[0]
 

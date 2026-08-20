@@ -11,8 +11,10 @@ for the fuller explanation of what this bridge does and why it's needed
 import asyncio
 import json
 import logging
+import os
 import time  # noqa: F401 - kept so `chat_bridge.time.sleep` stays monkeypatchable (see llm_client.py's docstring)
 from pathlib import Path
+from typing import Callable
 
 import requests  # noqa: F401 - kept so `chat_bridge.requests.post` stays monkeypatchable (see llm_client.py's docstring)
 from mcp import ClientSession
@@ -26,15 +28,50 @@ from .llm_client import (
     _retry_delay_seconds,
 )
 
-# Deliberately llm_client.CHAT_MODEL, NOT llm_client.DEFAULT_MODEL - see
-# llm_client.py's comment for the full story. qwen2.5:3b (DEFAULT_MODEL) was
-# tried here too and confirmed unreliable at multi-tool reasoning multiple
-# times; back to the cloud model for this loop specifically. qwen2.5:3b
-# stays the default for one-shot test-content generation
-# (llm_client.DEFAULT_MODEL), where a bad response gets validated/retried
-# rather than silently trusted.
+# Deliberately llm_client.CHAT_MODEL/CHAT_PROVIDER, NOT llm_client.DEFAULT_MODEL
+# - see llm_client.py's comment for the full story. qwen2.5:3b
+# (DEFAULT_MODEL) was tried here too and confirmed unreliable at
+# multi-tool reasoning multiple times; qwen2.5:3b stays the default for
+# one-shot test-content generation (llm_client.DEFAULT_MODEL), where a bad
+# response gets validated/retried rather than silently trusted.
 DEFAULT_MODEL = llm_client.CHAT_MODEL
-MAX_TOOL_HOPS = 12  # a safety cap on chained tool calls per user turn
+DEFAULT_PROVIDER = llm_client.CHAT_PROVIDER
+
+# A safety cap on chained tool calls per user turn - originally 12, raised
+# to 20 after a confirmed real case: a bug scan against minimax-m3:cloud
+# (a "thinking" model - real, substantial per-call latency, not just
+# network overhead) took ~100s+ PER BATCH across 12 batches, hitting the
+# old cap at hop 8/12 with only 4 batches done. Safe to raise now
+# specifically because get_bug_scan_task_status/get_qa_task_status's
+# wait_seconds mechanism means each poll already costs real, BOUNDED time
+# (up to MAX_STATUS_WAIT_SECONDS) rather than returning instantly - the cap
+# no longer needs to protect against a confused model spinning through
+# hops in milliseconds, only against genuinely unbounded looping, which 20
+# hops still catches, just later.
+MAX_TOOL_HOPS = 20
+
+_NO_OP_PROGRESS: Callable[[dict], None] = lambda event: None  # noqa: E731
+
+
+def mcp_server_env() -> dict[str, str]:
+    """Extra environment variables the spawned MCP server subprocess
+    (mcp_project.server, launched via stdio_client in web/app.py and
+    scripts/chat_with_mcp.py) needs beyond what the MCP SDK forwards by
+    default.
+
+    mcp.client.stdio.get_default_environment() deliberately passes only a
+    small safe allowlist (PATH, TEMP, USERNAME, ...) to the child process -
+    NOT the parent's full environment - specifically so secrets aren't
+    leaked to a spawned server by accident. That means OPENAI_API_KEY being
+    set in your shell has NO effect on the subprocess unless explicitly
+    forwarded here - confirmed as the real cause of "OPENAI_API_KEY is not
+    set" errors from MCP-tool-routed calls (start_qa_task,
+    start_bug_scan_task, test_project) even with the key correctly set and
+    visible via `echo $env:OPENAI_API_KEY` in the same terminal. Only
+    forwards the one key actually needed, not the whole environment - keeps
+    the SDK's minimal-inheritance intent instead of undoing it wholesale."""
+    value = os.environ.get(llm_client.OPENAI_API_KEY_ENV_VAR)
+    return {llm_client.OPENAI_API_KEY_ENV_VAR: value} if value else {}
 
 # --- debug logging: every turn, every hop, every tool call, to a file ---
 #
@@ -141,6 +178,55 @@ SYSTEM_PROMPT = (
     "what that run returned - passed, failed, or errored. If it fails, you "
     "may revise the test file and re-run it, but always report the actual "
     "last run's result, never an assumed one. "
+    "If the user asks you to check a project for bugs/vulnerabilities IN GENERAL - "
+    "'find bugs in this project', 'check for any known bugs', 'is this project "
+    "buggy' - with no specific symptom described, call start_bug_scan_task right "
+    "after register_project. start_bug_scan_task's model/provider default to "
+    "whatever this chat itself is currently using (usually a capable cloud model "
+    "already) - but that default is NOT remembered across separate calls if the "
+    "user explicitly asks for something ELSE (a specific model/provider, e.g. "
+    "'use gpt-4o-mini'). If they did, pass that same explicit override again on "
+    "every subsequent start_bug_scan_task call for this project - including after "
+    "a scan finished, failed, or the server restarted - until they say otherwise. "
+    "Never silently drop an explicit override the user already gave you. "
+    "After starting the scan, call get_bug_scan_task_status(task_id, "
+    "wait_seconds=280) - NOT with wait_seconds left at 0. That blocks server-side "
+    "until the scan finishes or 280 seconds pass, so you get the real final report "
+    "in ONE call instead of spamming 'still running' updates. A slow model can take "
+    "100s+ PER BATCH (confirmed real, even on a capable cloud model) across many "
+    "batches (batches run concurrently, but a scan can still take several minutes), "
+    "so if it's STILL 'running' after that: check `result` first - it's updated "
+    "with real findings gathered so far even while running (verdict='RUNNING'), so "
+    "if it's non-empty, SHARE those findings now with a clear 'N findings so far, "
+    "review still in progress' framing rather than telling the user nothing. Then "
+    "call get_bug_scan_task_status again the same way (wait_seconds=280) up to 4 "
+    "more times - only after that should you stop, tell the user the scan is still "
+    "in progress with its task_id and roughly how many batches remain (visible in "
+    "its steps), and say they can ask you to check again shortly. "
+    "Never call get_bug_scan_task_status with wait_seconds=0 in a rapid loop - that "
+    "burns tool-call hops instantly without any real time passing, and just "
+    "dead-ends the turn with nothing to show for it. If the user then follows "
+    "up (e.g. 'yes', 'keep going', anything that isn't explicitly asking for a "
+    "faster/shallower check) while a scan is still running, just call "
+    "get_bug_scan_task_status on its EXISTING task_id again (with wait_seconds=280) "
+    "- do NOT call stop_bug_scan_task and restart a NEW scan with "
+    "dry_run=True to get a quicker answer. dry_run=True skips the LLM review "
+    "entirely and only returns shallow pattern-matched findings (hardcoded secrets, "
+    "etc.) - cancelling a real scan to fall back to that throws away the one thing "
+    "that can find actual logic/security bugs, and gives a worse, incomplete answer "
+    "in the name of speed the user never asked for. Only use dry_run=True when the "
+    "user explicitly asks for a quick/pattern-only check instead of a full review. "
+    "Do NOT try to hand-review "
+    "the codebase yourself by calling read_project_file file-by-file - that's slow, "
+    "unsystematic, and exactly what this tool replaces. Reserve start_bug_investigation "
+    "for when the user "
+    "describes an actual observed incident (an error message, a failing endpoint, "
+    "specific unexpected behavior) to correlate against tests/git/logs - it cannot "
+    "find a logic bug that was never observed failing, only start_bug_scan_task "
+    "can. Report the scan's real findings (file, line, severity, title) and its "
+    "limitations - every finding is a heuristic lead to verify, never state one as "
+    "a confirmed bug, and never claim the project has no bugs just because the "
+    "scan found none. "
     "Prefer calling a tool over guessing whenever a tool could answer the question. "
     "Never predict or guess an answer a tool could give you instead - this applies "
     "especially to test results: if asked whether tests pass, or what a test run "
@@ -178,21 +264,39 @@ async def call_mcp_tool(session: ClientSession, name: str, arguments: dict) -> s
     return f"ERROR: {text}" if result.is_error else text
 
 
-async def ask_ollama(messages: list[dict], tools: list[dict], model: str = DEFAULT_MODEL) -> dict:
+async def ask_ollama(
+    messages: list[dict], tools: list[dict], model: str = DEFAULT_MODEL, provider: str = DEFAULT_PROVIDER
+) -> dict:
     """Runs the (blocking) HTTP call in a worker thread so it never blocks
     the asyncio event loop - avoids adding httpx as a new dependency just
-    for this. The actual request/retry logic lives in llm_client.py, shared
-    with test_generation.py's one-shot content generation."""
-    return await asyncio.to_thread(llm_client.chat_completion, messages, tools, model)
+    for this. The actual request/retry logic (and the Ollama/OpenAI
+    dispatch) lives in llm_client.py, shared with test_generation.py's
+    one-shot content generation."""
+    return await asyncio.to_thread(llm_client.chat_completion, messages, tools, model, provider)
 
 
 async def run_chat_turn(
-    session: ClientSession, ollama_tools: list[dict], messages: list[dict], user_input: str, model: str = DEFAULT_MODEL
+    session: ClientSession,
+    ollama_tools: list[dict],
+    messages: list[dict],
+    user_input: str,
+    model: str = DEFAULT_MODEL,
+    provider: str = DEFAULT_PROVIDER,
+    progress: Callable[[dict], None] = _NO_OP_PROGRESS,
 ) -> tuple[str, list[dict]]:
     """Runs one full user turn - possibly several chained tool calls - and
     returns (final_reply_text, tool_call_events). Mutates `messages` in
     place (appends the whole exchange), so the caller owns persisting
-    conversation history across turns."""
+    conversation history across turns.
+
+    progress(event) is called with a {"type": "thinking"} event right
+    before each hop's ask_ollama call, and a {"type": "tool_call", "name",
+    "arguments", "result"} event right after each tool call resolves (same
+    shape as the tool_events this function already returns) - lets a
+    caller (web/app.py's background chat task) surface live turn progress
+    instead of the whole turn being one opaque wait. Defaults to a no-op,
+    so scripts/chat_with_mcp.py and every existing caller needs zero
+    changes."""
     turn_start = time.monotonic()
     messages.append({"role": "user", "content": user_input})
     tool_events: list[dict] = []
@@ -200,7 +304,8 @@ async def run_chat_turn(
 
     for hop in range(1, MAX_TOOL_HOPS + 1):
         hop_start = time.monotonic()
-        assistant_message = await ask_ollama(messages, ollama_tools, model=model)
+        progress({"type": "thinking"})
+        assistant_message = await ask_ollama(messages, ollama_tools, model=model, provider=provider)
         hop_seconds = round(time.monotonic() - hop_start, 2)
         messages.append(assistant_message)
 
@@ -231,7 +336,15 @@ async def run_chat_turn(
                 name, status, tool_seconds, _log_field(arguments), _log_field(result_text),
             )
             tool_events.append({"name": name, "arguments": arguments, "result": result_text})
-            messages.append({"role": "tool", "content": result_text, "name": name})
+            progress({"type": "tool_call", "name": name, "arguments": arguments, "result": result_text})
+            tool_reply = {"role": "tool", "content": result_text, "name": name}
+            if call.get("id"):
+                # OpenAI's API rejects a follow-up request unless every
+                # "tool" message names the call it's answering - Ollama
+                # tool_calls in this codebase don't carry an "id" today, so
+                # this is purely additive and doesn't change Ollama behavior.
+                tool_reply["tool_call_id"] = call["id"]
+            messages.append(tool_reply)
 
     total_seconds = round(time.monotonic() - turn_start, 2)
     logger.warning(

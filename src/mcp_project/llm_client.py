@@ -18,29 +18,51 @@ modules, so monkeypatching `chat_bridge.requests.post` or
 into, and existing tests keep working unchanged.
 """
 
+import os
 import time
 
 import requests
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 
+# A second provider, alongside Ollama - OpenAI's Chat Completions API uses
+# the same tool-calling JSON shape Ollama does (mcp_tools_to_ollama_format's
+# output needs no translation), so chat_completion()/generate_text() below
+# just dispatch on `provider` rather than needing two parallel call sites
+# everywhere. Picked over the `openai` SDK to avoid a new dependency for a
+# single POST - the same "raw requests over an SDK" choice this project
+# already made for Ollama itself.
+PROVIDER_OLLAMA = "ollama"
+PROVIDER_OPENAI = "openai"
+_VALID_PROVIDERS = {PROVIDER_OLLAMA, PROVIDER_OPENAI}
+
+OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
+OPENAI_API_KEY_ENV_VAR = "OPENAI_API_KEY"
+OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+
 # DEFAULT_MODEL: one-shot CONTENT generation, no tool-calling involved
 # (llm_client.generate_text, used by test_project's test synthesis).
 # qwen2.5:3b is a good trade-off here specifically because that whole
 # pipeline validates/runs/self-corrects its output - a bad generation gets
 # caught, not silently trusted. Local, so it never hits the cloud rate
-# limit.
+# limit. Unaffected by the CHAT_MODEL/CHAT_PROVIDER choice below - test
+# generation stays on the free local model by default.
 #
-# CHAT_MODEL: the interactive tool-calling loop (chat_bridge.run_chat_turn,
-# used by scripts/chat_with_mcp.py and web/app.py). qwen2.5:3b was tried
-# here multiple times and confirmed unreliable at multi-tool reasoning
-# (looping on identical tool calls, picking github_write_file over
-# register_project for a plain registration request, empty replies on
-# GitHub-issue-creation requests) - back to minimax-m3:cloud, confirmed
-# live and working (no rate limit) as of the account/session troubleshooting
-# just before this.
+# CHAT_MODEL/CHAT_PROVIDER: the interactive tool-calling loop
+# (chat_bridge.run_chat_turn, used by scripts/chat_with_mcp.py and
+# web/app.py - the model shown in the web UI's header). History: local
+# qwen2.5:3b was confirmed unreliable at multi-tool reasoning (looping on
+# identical tool calls, wrong-tool selection, empty replies); tried OpenAI
+# (gpt-4o-mini) directly, but that account had no billing/credits attached
+# (confirmed via a real "insufficient_quota" 429 - see
+# llm_client._is_insufficient_quota) - back to Ollama's cloud-proxied
+# minimax-m3:cloud, this time after `ollama signin` (its earlier
+# persistent rate-limiting was tied to that account not being signed in).
+# Needs a working `ollama signin` session on whatever machine runs the
+# server, same as any other ':cloud'-suffixed model.
 DEFAULT_MODEL = "qwen2.5:3b"
 CHAT_MODEL = "minimax-m3:cloud"
+CHAT_PROVIDER = PROVIDER_OLLAMA
 
 # ":cloud" models proxy through Ollama's hosted service, which rate-limits
 # requests - a real 429 hit repeatedly in testing, not hypothetical. A
@@ -59,9 +81,19 @@ MAX_RETRY_DELAY_SECONDS = 30
 REQUEST_TIMEOUT_SECONDS = 300
 
 
-def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAULT_MODEL) -> dict:
-    """Blocking. Returns the assistant message dict Ollama's /api/chat
-    responds with (role/content/tool_calls)."""
+def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAULT_MODEL, provider: str = PROVIDER_OLLAMA) -> dict:
+    """Blocking. Returns the assistant message dict in {role, content,
+    tool_calls} shape - the same contract regardless of provider, so
+    callers (chat_bridge.py's tool-calling loop, test_generation.py's
+    one-shot generation) never need to know which one actually answered."""
+    if provider == PROVIDER_OPENAI:
+        return _openai_chat_completion(messages, tools, model)
+    if provider != PROVIDER_OLLAMA:
+        raise ValueError(f"Unknown provider '{provider}' - must be one of {sorted(_VALID_PROVIDERS)}")
+    return _ollama_chat_completion(messages, tools, model)
+
+
+def _ollama_chat_completion(messages: list[dict], tools: list[dict], model: str) -> dict:
     payload = {"model": model, "messages": messages, "tools": tools, "stream": False}
 
     for attempt in range(MAX_429_RETRIES + 1):
@@ -84,11 +116,11 @@ def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAUL
                 "retrying, or use a smaller/faster model if this keeps happening."
             ) from e
 
-        if response.status_code == 429 and attempt < MAX_429_RETRIES:
-            time.sleep(_retry_delay_seconds(response, attempt))
-            continue
         if response.status_code == 429:
-            raise ConnectionError(_rate_limit_message(model))
+            if attempt < MAX_429_RETRIES and not _is_ollama_quota_exhausted(response):
+                time.sleep(_retry_delay_seconds(response, attempt))
+                continue
+            raise ConnectionError(_rate_limit_message(model, response, attempts_made=attempt))
         if response.status_code == 404:
             raise LookupError(f"Ollama doesn't recognize model '{model}'. Pull it with: ollama pull {model}")
         if response.status_code >= 400:
@@ -105,48 +137,166 @@ def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAUL
         return response.json()["message"]
 
 
-def _http_error_message(model: str, response: "requests.Response") -> str:
+def _ollama_error_detail(response: "requests.Response") -> str | None:
     """Ollama returns a JSON {"error": "..."} body for most failures - a
     real, confirmed case: glm-5.2:cloud returned 403 with body
     {"error": "this model requires a subscription, upgrade for access:
-    https://ollama.com/upgrade"}. Falls back to raw response text if the
-    body isn't the expected JSON shape, so this never raises a LESS
-    informative error than what raise_for_status() would have given."""
+    https://ollama.com/upgrade"}. Returns None if the body isn't that
+    expected JSON shape, so callers can fall back to raw response text
+    rather than losing the detail."""
     try:
-        detail = response.json().get("error")
+        return response.json().get("error")
     except (ValueError, AttributeError):
-        detail = None
-    detail = detail or response.text[:300] or "(no error detail in the response)"
+        return None
+
+
+def _http_error_message(model: str, response: "requests.Response") -> str:
+    detail = _ollama_error_detail(response) or response.text[:300] or "(no error detail in the response)"
     return f"Ollama returned HTTP {response.status_code} for model '{model}': {detail}"
 
 
-def _rate_limit_message(model: str) -> str:
+def _is_ollama_quota_exhausted(response: "requests.Response") -> bool:
+    """A hard, non-transient cap - confirmed real body from a genuine
+    weekly-limited account: {"error": "you (<user>) have reached your
+    weekly usage limit, upgrade for higher limits: https://ollama.com/upgrade"}.
+    Unlike a transient overload, retrying can never fix this before the
+    limit resets - checked so the retry loop can skip straight to raising
+    instead of wasting MAX_429_RETRIES attempts and their backoff delays."""
+    detail = (_ollama_error_detail(response) or "").lower()
+    return "usage limit" in detail
+
+
+def _rate_limit_message(model: str, response: "requests.Response | None" = None, attempts_made: int = MAX_429_RETRIES) -> str:
     """A 429 from Ollama does NOT always mean the cloud proxy is throttling
     - a purely local model can also get a 429 if Ollama itself is
     overloaded (too many concurrent requests - e.g. duplicate/stale server
     processes all calling it at once - or the model still loading). The
     message used to unconditionally blame "the cloud service" even for
     local models, which was actively misleading once qwen2.5:3b (local)
-    became the default and someone hit a 429 for an unrelated reason."""
+    became the default and someone hit a 429 for an unrelated reason.
+
+    `response`, when given, is used to surface Ollama's own real error
+    detail (e.g. the weekly-quota message above) instead of a fully generic
+    message - and to give accurate quota-specific advice instead of "wait a
+    bit and try again", which is actively wrong for a weekly cap."""
+    detail = _ollama_error_detail(response) if response is not None else None
+    retry_note = f"after {attempts_made} retr{'y' if attempts_made == 1 else 'ies'}" if attempts_made else "on the first attempt"
+
     if model.endswith(":cloud"):
-        return (
-            f"Ollama's cloud service is rate-limiting requests (HTTP 429) for '{model}' and didn't recover "
-            f"after {MAX_429_RETRIES} retries. Wait a bit and try again, or switch to a locally-pulled model "
-            "(one without a ':cloud' suffix) to avoid rate limits entirely."
-        )
+        base = f"Ollama's cloud service is rate-limiting requests (HTTP 429) for '{model}', {retry_note}"
+        if detail:
+            base += f": {detail}"
+        if response is not None and _is_ollama_quota_exhausted(response):
+            return f"{base}\nThis is a hard usage cap, not a transient limit - waiting briefly won't help. Wait for it to reset, upgrade at https://ollama.com/upgrade, or switch to a locally-pulled model (one without a ':cloud' suffix) to avoid it entirely."
+        return f"{base}. Wait a bit and try again, or switch to a locally-pulled model (one without a ':cloud' suffix) to avoid rate limits entirely."
+
+    base = f"Ollama returned HTTP 429 for local model '{model}', {retry_note}"
+    if detail:
+        base += f": {detail}"
     return (
-        f"Ollama returned HTTP 429 for local model '{model}' and didn't recover after {MAX_429_RETRIES} "
-        "retries. This isn't the cloud rate limit (that only applies to ':cloud'-suffixed models) - it usually "
+        f"{base}. This isn't the cloud rate limit (that only applies to ':cloud'-suffixed models) - it usually "
         "means Ollama itself is overloaded: too many concurrent requests (check for duplicate/stale server "
         "processes), or the model is still loading. Check `ollama ps` and close any extra processes calling it."
     )
 
 
-def generate_text(prompt: str, model: str = DEFAULT_MODEL) -> str:
+def _openai_chat_completion(messages: list[dict], tools: list[dict], model: str) -> dict:
+    api_key = os.environ.get(OPENAI_API_KEY_ENV_VAR)
+    if not api_key:
+        raise ConnectionError(
+            f"The {OPENAI_API_KEY_ENV_VAR} environment variable is not set. Get an API key from "
+            f"https://platform.openai.com/api-keys and set {OPENAI_API_KEY_ENV_VAR} before using provider='openai'."
+        )
+    headers = {"Authorization": f"Bearer {api_key}"}
+    payload = {"model": model, "messages": messages}
+    if tools:
+        payload["tools"] = tools
+
+    for attempt in range(MAX_429_RETRIES + 1):
+        try:
+            response = requests.post(OPENAI_CHAT_URL, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
+        except requests.exceptions.ConnectionError as e:
+            raise ConnectionError(f"Could not reach OpenAI's API at {OPENAI_CHAT_URL}. {e}") from e
+        except requests.exceptions.Timeout as e:
+            raise ConnectionError(f"OpenAI didn't respond within {REQUEST_TIMEOUT_SECONDS}s for model '{model}'.") from e
+
+        if response.status_code == 429:
+            if attempt < MAX_429_RETRIES and not _is_insufficient_quota(response):
+                time.sleep(_retry_delay_seconds(response, attempt))
+                continue
+            raise ConnectionError(_openai_429_message(model, response, attempts_made=attempt))
+        if response.status_code == 401:
+            raise ConnectionError(
+                f"OpenAI rejected the {OPENAI_API_KEY_ENV_VAR} (HTTP 401) - check that it's valid and not expired."
+            )
+        if response.status_code == 404:
+            raise LookupError(f"OpenAI doesn't recognize model '{model}'.")
+        if response.status_code >= 400:
+            raise ConnectionError(_openai_http_error_message(model, response))
+        return response.json()["choices"][0]["message"]
+
+
+def _openai_error_body(response: "requests.Response") -> dict:
+    """OpenAI's error body is {"error": {"message": ..., "type": ...}} -
+    shaped differently from Ollama's flat {"error": "..."}. Returns {} if
+    the body isn't that expected JSON shape, so callers never have to
+    special-case a malformed/empty response."""
+    try:
+        error = response.json().get("error")
+        return error if isinstance(error, dict) else {}
+    except (ValueError, AttributeError):
+        return {}
+
+
+def _openai_http_error_message(model: str, response: "requests.Response") -> str:
+    """Mirrors _http_error_message's "surface the real detail, fall back to
+    raw text" pattern rather than reusing it directly, since the body shape
+    differs."""
+    detail = _openai_error_body(response).get("message")
+    detail = detail or response.text[:300] or "(no error detail in the response)"
+    return f"OpenAI returned HTTP {response.status_code} for model '{model}': {detail}"
+
+
+def _is_insufficient_quota(response: "requests.Response") -> bool:
+    """"insufficient_quota" (no credits/payment method on the account) is a
+    429 that retrying can NEVER fix, unlike a genuine too-many-requests
+    limit - checked so the retry loop can skip straight to raising instead
+    of wasting MAX_429_RETRIES attempts (and their backoff delays) on
+    something no amount of waiting resolves."""
+    error = _openai_error_body(response)
+    error_type = error.get("type") or error.get("code") or ""
+    return "quota" in error_type or "insufficient_quota" in (error.get("message") or "")
+
+
+def _openai_429_message(model: str, response: "requests.Response", attempts_made: int) -> str:
+    """A 429 from OpenAI means two VERY different things depending on
+    error.type/error.code, confirmed via OpenAI's own documented error
+    shapes - conflating them wastes a user's time chasing the wrong fix:
+    - insufficient_quota: no credits/payment method on the account - no
+      amount of waiting or retrying fixes this, it needs billing set up.
+      Raised immediately, without wasting retries (see _is_insufficient_quota).
+    - anything else (e.g. "requests"/"tokens" rate limit types): a genuine
+      too-many-requests-per-minute limit - waiting/retrying or a higher
+      usage tier fixes this."""
+    error = _openai_error_body(response)
+    retry_note = f"after {attempts_made} retr{'y' if attempts_made == 1 else 'ies'}" if attempts_made else "on the first attempt"
+    base = f"OpenAI is rate-limiting requests (HTTP 429) for model '{model}', {retry_note}"
+    if error.get("message"):
+        base += f": {error['message']}"
+    if _is_insufficient_quota(response):
+        return (
+            f"{base}\nThis looks like a BILLING issue, not a rate limit - your OpenAI account has no "
+            "credits/payment method attached. Add one at https://platform.openai.com/account/billing - "
+            "waiting and retrying will not fix this."
+        )
+    return f"{base}\nWait a bit and try again, or check your usage tier/limits at https://platform.openai.com/account/limits."
+
+
+def generate_text(prompt: str, model: str = DEFAULT_MODEL, provider: str = PROVIDER_OLLAMA) -> str:
     """One-shot content generation (no tool-calling) - what test_generation.py
     uses to synthesize test file content: a single user message, no tools,
     just the model's raw text reply."""
-    message = chat_completion([{"role": "user", "content": prompt}], tools=[], model=model)
+    message = chat_completion([{"role": "user", "content": prompt}], tools=[], model=model, provider=provider)
     return message.get("content", "") or ""
 
 

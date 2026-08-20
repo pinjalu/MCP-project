@@ -1,18 +1,18 @@
-"""Interactive terminal chat: a local/cloud Ollama model <-> this project's
-real MCP server.
+"""Interactive terminal chat: an LLM (Ollama or OpenAI - see
+chat_bridge.DEFAULT_PROVIDER) <-> this project's real MCP server.
 
-Ollama doesn't speak MCP natively, so mcp_project.chat_bridge is the
-bridge:
+Neither Ollama nor OpenAI speaks MCP natively, so mcp_project.chat_bridge
+is the bridge:
   1. Launches the MCP server as a real subprocess over stdio, using the
      official `mcp` client SDK (mcp.ClientSession) - the exact same
      protocol a real MCP client (Claude Desktop, Claude Code, etc.) uses.
-  2. Converts every MCP tool's JSON Schema into Ollama's tool-calling
-     format.
-  3. Runs a chat loop: your message goes to Ollama along with the tool
+  2. Converts every MCP tool's JSON Schema into the (identical, for both
+     providers) tool-calling format.
+  3. Runs a chat loop: your message goes to the model along with the tool
      list; any tool_calls in its response are executed for real against
      the MCP server (this script has no special access beyond what any
-     MCP client has), results are fed back, and Ollama's final answer is
-     printed.
+     MCP client has), results are fed back, and the model's final answer
+     is printed.
 
 This terminal script and web/app.py (the browser chat UI) share the exact
 same bridge logic (chat_bridge.py) - one tested implementation, not two.
@@ -41,9 +41,10 @@ if sys.platform == "win32":
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from mcp_project import chat_bridge
+from mcp_project import chat_bridge, llm_client
 
 MODEL = chat_bridge.DEFAULT_MODEL
+PROVIDER = chat_bridge.DEFAULT_PROVIDER
 
 
 def _preflight_check_ollama() -> None:
@@ -67,8 +68,23 @@ def _preflight_check_ollama() -> None:
         )
 
 
+def _preflight_check_openai() -> None:
+    """OpenAI needs no reachability check (it's a plain HTTPS API, not a
+    local service to start) - just confirm the API key exists, so a missing
+    key fails immediately here instead of mid-conversation."""
+    if not os.environ.get(llm_client.OPENAI_API_KEY_ENV_VAR):
+        raise SystemExit(
+            f"\nThe {llm_client.OPENAI_API_KEY_ENV_VAR} environment variable is not set.\n"
+            f"Get an API key from https://platform.openai.com/api-keys and set "
+            f"{llm_client.OPENAI_API_KEY_ENV_VAR} before running this script."
+        )
+
+
 async def main() -> None:
-    _preflight_check_ollama()
+    if PROVIDER == llm_client.PROVIDER_OPENAI:
+        _preflight_check_openai()
+    else:
+        _preflight_check_ollama()
 
     log_path = chat_bridge.configure_logging()
     print(f"Chat debug log: {log_path}")
@@ -80,9 +96,11 @@ async def main() -> None:
             f"\nExpected a virtualenv Python at:\n  {python_exe}\n"
             "Run this script from the project's own .venv, or edit python_exe below to point at your interpreter."
         )
-    params = StdioServerParameters(command=python_exe, args=["-m", "mcp_project.server"], cwd=project_root)
+    params = StdioServerParameters(
+        command=python_exe, args=["-m", "mcp_project.server"], cwd=project_root, env=chat_bridge.mcp_server_env()
+    )
 
-    print(f"Connecting to the MCP server (model: {MODEL})...")
+    print(f"Connecting to the MCP server (provider: {PROVIDER}, model: {MODEL})...")
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
@@ -104,7 +122,9 @@ async def main() -> None:
                     continue
 
                 try:
-                    reply, tool_events = await chat_bridge.run_chat_turn(session, ollama_tools, messages, user_input, model=MODEL)
+                    reply, tool_events = await chat_bridge.run_chat_turn(
+                        session, ollama_tools, messages, user_input, model=MODEL, provider=PROVIDER
+                    )
                 except (ConnectionError, LookupError) as e:
                     print(f"\n{e}\n")
                     continue

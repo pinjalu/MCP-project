@@ -34,6 +34,7 @@ def run_qa_workflow(
     dry_run: bool = False,
     timeout: int = 60,
     model: str = llm_client.DEFAULT_MODEL,
+    provider: str = llm_client.PROVIDER_OLLAMA,
     progress: Callable[[str], None] = _NO_OP_PROGRESS,
     should_cancel: Callable[[], bool] = _NEVER_CANCEL,
 ) -> QAReport:
@@ -144,7 +145,7 @@ def run_qa_workflow(
             progress(f"Generating test {i}/{len(candidates)} for {gap['name']}...")
             try:
                 outcome = test_generation.generate_validate_and_run(
-                    root, project_id, store, gap, generation_framework, model=model, timeout=timeout
+                    root, project_id, store, gap, generation_framework, model=model, provider=provider, timeout=timeout
                 )
                 generated_tests.append({"gap_name": gap["name"], **outcome})
                 progress(f"Test {i}/{len(candidates)} ({gap['name']}): {outcome.get('status')}")

@@ -9,11 +9,12 @@ old and new, isolated to exactly the project it was asked about.
 """
 
 import threading
+import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bug_service, code_search, file_reader, git_inspector, github_connector, llm_client, messaging_service, ml_service, qa_orchestrator, symbols, test_authoring, test_service
+from . import bug_service, code_review_scan, code_search, file_reader, git_inspector, github_connector, llm_client, messaging_service, ml_service, qa_orchestrator, symbols, test_authoring, test_service
 from .bug_models import BugInvestigationStore
 from .connector_store import ConnectorStore
 from .detectors import build_profile
@@ -24,6 +25,26 @@ from .registry import ProjectRegistry
 from .scanner import ProjectScanner
 from .test_history import TestRunStore
 
+MAX_STATUS_WAIT_SECONDS = 300
+
+
+def _get_task_status_with_wait(store: QATaskStore, task_id: str, wait_seconds: int) -> dict:
+    """Blocks (polling the in-memory store once a second) until the task
+    leaves "running" or wait_seconds elapses, then returns its current
+    state - lets a caller get the FINAL result in ONE tool call instead of
+    many rapid short polls, each of which is a full LLM round-trip from a
+    chat loop that returns instantly regardless of whether the task is
+    actually any closer to done. Still returns promptly for an
+    already-finished task (wait_seconds is a ceiling, not a fixed delay),
+    and still honestly returns a "running" state if the ceiling is reached
+    first - never fabricates completion."""
+    deadline = time.monotonic() + wait_seconds
+    task = store.get(task_id)  # validates task_id up front - raises immediately if unknown
+    while task.status == "running" and time.monotonic() < deadline:
+        time.sleep(1)
+        task = store.get(task_id)
+    return task.model_dump(mode="json")
+
 
 def create_server(
     registry: ProjectRegistry | None = None,
@@ -32,6 +53,7 @@ def create_server(
     investigation_store: InvestigationStore | None = None,
     connector_store: ConnectorStore | None = None,
     qa_task_store: QATaskStore | None = None,
+    bug_scan_task_store: QATaskStore | None = None,
 ) -> MCPServer:
     """Build the MCP server and wire its tools to a ProjectRegistry and the
     stores each investigation layer needs.
@@ -50,6 +72,7 @@ def create_server(
     investigation_store = investigation_store if investigation_store is not None else InvestigationStore()
     connector_store = connector_store if connector_store is not None else ConnectorStore()
     qa_task_store = qa_task_store if qa_task_store is not None else QATaskStore()
+    bug_scan_task_store = bug_scan_task_store if bug_scan_task_store is not None else QATaskStore(id_prefix="bug-scan-task")
     engine = InvestigationEngine(registry, test_run_store, bug_investigation_store, investigation_store)
     scanner = ProjectScanner()
     mcp = MCPServer("mcp-project")
@@ -341,27 +364,38 @@ def create_server(
         dry_run: bool = False,
         timeout: int = 60,
         model: str = llm_client.DEFAULT_MODEL,
+        provider: str = llm_client.PROVIDER_OLLAMA,
     ) -> dict:
         """The full AI QA/Test Engineer workflow in one call: detect the test
         framework with evidence, run any existing tests, analyze source code
         for untested functions/routes and prioritize the gaps, and - unless
         dry_run or generate_missing_tests=False - generate, validate, run,
         and (if a generated test is itself wrong) self-correct tests for the
-        highest-priority gaps, via a real call to a local LLM (Ollama).
-        Generated tests are always written to a dedicated generated/
-        subfolder, never mixed with or overwriting human-authored tests, and
-        application source code is never modified - only reported on.
+        highest-priority gaps, via a real call to an LLM. Generated tests are
+        always written to a dedicated generated/ subfolder, never mixed with
+        or overwriting human-authored tests, and application source code is
+        never modified - only reported on.
         Returns a full QAReport: what was found, tested, generated, passed,
         failed, and what remains unknown. Never claims a project is "fully
         tested" - dry_run=True skips generation/execution for a quick,
         read-only analysis first. If the default cloud model is being rate-
         limited (HTTP 429), pass model to a locally-pulled model instead
         (one without a ':cloud' suffix, e.g. 'qwen2.5:3b' if you have it
-        pulled) - local models never hit that limit."""
+        pulled) - local models never hit that limit. provider stays
+        'ollama' for ANY Ollama-hosted model - local (e.g. 'qwen2.5:3b') or
+        Ollama's own cloud-proxied ones (e.g. 'minimax-m3:cloud', needs a
+        working `ollama signin` session on the server) - only pass
+        provider='openai' (with a real OpenAI model name, e.g.
+        'gpt-4o-mini') to use OpenAI's API instead, which requires
+        OPENAI_API_KEY to be set on the server. If the user asks for a
+        specific model/provider, honor it - it's independent of whatever
+        model is driving this chat conversation."""
         if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
             raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
         if max_generated_tests < 0:
             raise ValueError("max_generated_tests must not be negative")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
+            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
 
         project = registry.get(project_id)
         report = qa_orchestrator.run_qa_workflow(
@@ -373,6 +407,7 @@ def create_server(
             dry_run=dry_run,
             timeout=timeout,
             model=model,
+            provider=provider,
         )
         return report.model_dump()
 
@@ -384,6 +419,7 @@ def create_server(
         dry_run: bool = False,
         timeout: int = 60,
         model: str = llm_client.DEFAULT_MODEL,
+        provider: str = llm_client.PROVIDER_OLLAMA,
     ) -> dict:
         """Starts test_project()'s full AI QA/Test Engineer workflow in the
         BACKGROUND and returns immediately with a task_id - for callers (the
@@ -392,11 +428,17 @@ def create_server(
         get_qa_task_status(task_id) for progress/result; call
         stop_qa_task(task_id) to request cancellation. Prefer the plain
         test_project() tool when you just want the final report in one call
-        and don't need progress or cancellation."""
+        and don't need progress or cancellation. provider stays 'ollama' for
+        any Ollama-hosted model, local or cloud-proxied (e.g.
+        'minimax-m3:cloud', needs a working `ollama signin` session); pass
+        provider='openai' with a real OpenAI model name instead to use
+        OpenAI's API - requires OPENAI_API_KEY to be set."""
         if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
             raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
         if max_generated_tests < 0:
             raise ValueError("max_generated_tests must not be negative")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
+            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
 
         project = registry.get(project_id)
         task = qa_task_store.create(project.project_id)
@@ -412,6 +454,7 @@ def create_server(
                     dry_run=dry_run,
                     timeout=timeout,
                     model=model,
+                    provider=provider,
                     progress=lambda message: qa_task_store.append_step(task.task_id, message),
                     should_cancel=lambda: qa_task_store.is_cancel_requested(task.task_id),
                 )
@@ -423,13 +466,20 @@ def create_server(
         return {"task_id": task.task_id}
 
     @mcp.tool()
-    def get_qa_task_status(task_id: str) -> dict:
+    def get_qa_task_status(task_id: str, wait_seconds: int = 0) -> dict:
         """Current status of a background QA task started with
         start_qa_task(): status ("running"/"completed"/"failed"/"cancelled"),
         the live step log so far, and the final QAReport once status is
-        "completed" or "cancelled" (a partial report - see test_project())."""
-        task = qa_task_store.get(task_id)
-        return task.model_dump(mode="json")
+        "completed" or "cancelled" (a partial report - see test_project()).
+        Pass wait_seconds > 0 (e.g. 90) to block here until the task
+        finishes or that many seconds elapse, returning the final result in
+        ONE call - prefer this over calling this tool repeatedly in a tight
+        loop, which burns tool-call hops without any real time passing
+        between them. If still 'running' after wait_seconds, call again
+        with a fresh wait_seconds rather than looping rapidly."""
+        if not 0 <= wait_seconds <= MAX_STATUS_WAIT_SECONDS:
+            raise ValueError(f"wait_seconds must be between 0 and {MAX_STATUS_WAIT_SECONDS}")
+        return _get_task_status_with_wait(qa_task_store, task_id, wait_seconds)
 
     @mcp.tool()
     def stop_qa_task(task_id: str) -> dict:
@@ -471,6 +521,117 @@ def create_server(
             environment=environment,
         )
         return report.model_dump(mode="json")
+
+    # --- Step 4b: project-wide static bug scan ---
+    #
+    # Distinct from start_bug_investigation above: that tool correlates a
+    # DESCRIBED symptom against tests/git/logs. This one has no symptom to
+    # correlate - it reads real source code and reviews it for concrete
+    # defects, the same thing a human reviewer does when asked "is anything
+    # wrong with this project" with no specific incident in hand. Runs in
+    # the background (real, possibly slow LLM calls) with the same
+    # start/poll/stop shape as start_qa_task, above.
+
+    @mcp.tool()
+    def start_bug_scan_task(
+        project_id: str,
+        model: str = llm_client.CHAT_MODEL,
+        provider: str = llm_client.CHAT_PROVIDER,
+        max_files: int = code_review_scan.DEFAULT_MAX_FILES,
+        dry_run: bool = False,
+    ) -> dict:
+        """Starts a project-wide static bug scan in the BACKGROUND and
+        returns immediately with a task_id. Use this - NOT
+        start_bug_investigation - when asked to check a project for bugs/
+        vulnerabilities IN GENERAL, with no specific symptom described
+        (e.g. "find bugs in this project", "check for any known bugs").
+        Reserve start_bug_investigation for when the user describes an
+        actual observed incident (an error, a failing endpoint, unexpected
+        behavior) to correlate against tests/git/logs - keyword correlation
+        can't find a logic bug that was never observed failing.
+
+        Reviews application source file-by-file (in LLM-sized batches) for
+        concrete logic/security/reliability defects, combined with a fast
+        deterministic pattern pre-filter (hardcoded secrets, eval/exec,
+        shell injection, XSS sinks, ...). dry_run=True runs only the
+        pattern pre-filter - fast and free, no LLM calls. Poll
+        get_bug_scan_task_status(task_id) for progress/result; call
+        stop_bug_scan_task(task_id) to request cancellation. Every finding
+        is a heuristic lead to verify, never a confirmed defect - absence
+        of a finding is not proof of absence. Defaults to whatever the chat
+        itself is currently using (llm_client.CHAT_MODEL/CHAT_PROVIDER) -
+        NOT llm_client.DEFAULT_MODEL (the local model test generation uses),
+        since a bug-scan finding has no self-correction safety net and
+        benefits far more from a capable model. To use a different model:
+        pass any other Ollama-hosted model name in `model` (local or
+        cloud-proxied like 'minimax-m3:cloud' - needs a working
+        `ollama signin` session on the server) while leaving provider='ollama',
+        or pass provider='openai' with a real OpenAI model name (e.g.
+        model='gpt-4o-mini') - requires OPENAI_API_KEY to be set on the
+        server. If the user asks to use a specific model/provider for the
+        scan, honor it even if it differs from the chat's own current
+        model/provider - they're independent settings."""
+        if max_files < 1:
+            raise ValueError("max_files must be at least 1")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
+            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
+
+        project = registry.get(project_id)
+        task = bug_scan_task_store.create(project.project_id)
+
+        def _run_in_background() -> None:
+            try:
+                report = code_review_scan.run_bug_scan(
+                    Path(project.path),
+                    project.project_id,
+                    model=model,
+                    provider=provider,
+                    max_files=max_files,
+                    dry_run=dry_run,
+                    progress=lambda message: bug_scan_task_store.append_step(task.task_id, message),
+                    should_cancel=lambda: bug_scan_task_store.is_cancel_requested(task.task_id),
+                    on_partial_result=lambda partial: bug_scan_task_store.update_partial_result(task.task_id, partial),
+                )
+                bug_scan_task_store.mark_completed(task.task_id, report.model_dump())
+            except Exception as e:  # a crash mid-scan must still be visible to the poller, not silently lost
+                bug_scan_task_store.mark_failed(task.task_id, str(e))
+
+        threading.Thread(target=_run_in_background, daemon=True).start()
+        return {"task_id": task.task_id}
+
+    @mcp.tool()
+    def get_bug_scan_task_status(task_id: str, wait_seconds: int = 0) -> dict:
+        """Current status of a background bug scan started with
+        start_bug_scan_task(): status ("running"/"completed"/"failed"/
+        "cancelled"), the live step log so far, and a CodeScanReport in
+        `result`. IMPORTANT: `result` can be populated even while status is
+        still "running" - it's updated after the deterministic pattern
+        scan and after EACH batch completes, carrying verdict="RUNNING" and
+        whatever findings have been gathered so far (batches run
+        concurrently, so this can appear well before all of them finish).
+        Treat a "RUNNING" verdict's findings as real but INCOMPLETE - safe
+        to share with the user ("N findings so far, review still in
+        progress"), just don't present it as the final answer. Once status
+        is "completed" or "cancelled", `result`'s verdict changes to
+        "COMPLETED"/"CANCELLED" and is final.
+        Pass wait_seconds > 0 (e.g. 90) to block here until the task
+        finishes or that many seconds elapse, returning the final result in
+        ONE call - prefer this over calling this tool repeatedly in a tight
+        loop, which burns tool-call hops without any real time passing
+        between them. If still 'running' after wait_seconds, call again
+        with a fresh wait_seconds rather than looping rapidly."""
+        if not 0 <= wait_seconds <= MAX_STATUS_WAIT_SECONDS:
+            raise ValueError(f"wait_seconds must be between 0 and {MAX_STATUS_WAIT_SECONDS}")
+        return _get_task_status_with_wait(bug_scan_task_store, task_id, wait_seconds)
+
+    @mcp.tool()
+    def stop_bug_scan_task(task_id: str) -> dict:
+        """Requests cancellation of a running bug scan. Cooperative, not
+        instant: an in-flight LLM batch call already in progress finishes
+        normally, but the scan stops before starting its NEXT batch and
+        returns a partial CodeScanReport (verdict="CANCELLED")."""
+        task = bug_scan_task_store.request_cancel(task_id)
+        return task.model_dump(mode="json")
 
     @mcp.tool()
     def get_bug_context(investigation_id: str) -> dict:

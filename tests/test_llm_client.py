@@ -120,6 +120,55 @@ def test_chat_completion_429_uses_the_model_specific_message(monkeypatch):
         llm_client.chat_completion([], [], model="qwen2.5:3b")
 
 
+def test_chat_completion_429_surfaces_ollamas_real_error_detail(monkeypatch):
+    """Confirmed real body from a genuine weekly-limited account:
+    {"error": "you (empirictest65) have reached your weekly usage limit,
+    upgrade for higher limits: https://ollama.com/upgrade"} - the message
+    used to be fully generic ("wait a bit and try again"), actively wrong
+    advice for a weekly cap that waiting a few seconds can't fix."""
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(429, {"error": "you (empirictest65) have reached your weekly usage limit, upgrade for higher limits: https://ollama.com/upgrade"}),
+    )
+
+    with pytest.raises(ConnectionError, match="hard usage cap") as exc_info:
+        llm_client.chat_completion([], [], model="minimax-m3:cloud")
+    assert "weekly usage limit" in str(exc_info.value)
+    assert "ollama.com/upgrade" in str(exc_info.value)
+
+
+def test_chat_completion_429_quota_exhausted_skips_wasted_retries(monkeypatch):
+    calls = []
+
+    def _fake_post(*a, **k):
+        calls.append(1)
+        return _FakeResponse(429, {"error": "you (x) have reached your weekly usage limit, upgrade for higher limits: https://ollama.com/upgrade"})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    with pytest.raises(ConnectionError, match="hard usage cap"):
+        llm_client.chat_completion([], [], model="minimax-m3:cloud")
+
+    assert len(calls) == 1
+
+
+def test_chat_completion_429_transient_overload_still_retries(monkeypatch):
+    """A plain 429 with no quota-specific wording is still treated as
+    transient and retried, unlike the quota-exhausted case above."""
+    calls = []
+
+    def _fake_post(*a, **k):
+        calls.append(1)
+        return _FakeResponse(429)
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    with pytest.raises(ConnectionError):
+        llm_client.chat_completion([], [], model="minimax-m3:cloud")
+
+    assert len(calls) == llm_client.MAX_429_RETRIES + 1
+
+
 def test_chat_completion_403_surfaces_ollamas_actual_error_message(monkeypatch):
     """Real, confirmed case: glm-5.2:cloud returned HTTP 403 with body
     {"error": "this model requires a subscription, upgrade for access:
@@ -144,3 +193,185 @@ def test_chat_completion_arbitrary_error_falls_back_to_response_text(monkeypatch
 
     with pytest.raises(ConnectionError, match="internal server error"):
         llm_client.chat_completion([], [], model="qwen2.5:3b")
+
+
+def test_chat_completion_rejects_an_unknown_provider():
+    with pytest.raises(ValueError, match="Unknown provider"):
+        llm_client.chat_completion([], [], provider="anthropic")
+
+
+# --- OpenAI provider ---
+
+
+def test_openai_chat_completion_raises_a_clear_error_when_api_key_missing(monkeypatch):
+    monkeypatch.delenv(llm_client.OPENAI_API_KEY_ENV_VAR, raising=False)
+
+    with pytest.raises(ConnectionError, match="OPENAI_API_KEY"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_openai_chat_completion_sends_bearer_auth_and_no_tools_key_when_empty(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.chat_completion([{"role": "user", "content": "hi"}], [], model="gpt-4o-mini", provider="openai")
+
+    assert result == {"role": "assistant", "content": "hi"}
+    assert captured["url"] == llm_client.OPENAI_CHAT_URL
+    assert captured["headers"]["Authorization"] == "Bearer sk-test-123"
+    assert "tools" not in captured["json"]
+
+
+def test_openai_chat_completion_includes_tools_key_when_non_empty(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    captured = {}
+    tools = [{"type": "function", "function": {"name": "register_project"}}]
+
+    def _fake_post(url, json, headers, timeout):
+        captured.update(json)
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    llm_client.chat_completion([], tools, model="gpt-4o-mini", provider="openai")
+
+    assert captured["tools"] == tools
+
+
+def test_openai_chat_completion_parses_message_from_choices(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1"}]}}]}),
+    )
+
+    result = llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+    assert result == {"role": "assistant", "content": None, "tool_calls": [{"id": "call_1"}]}
+
+
+def test_openai_chat_completion_retries_on_429_then_succeeds(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    responses = iter([_FakeResponse(429), _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "ok"}}]})])
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: next(responses))
+
+    result = llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+    assert result["content"] == "ok"
+
+
+def test_openai_chat_completion_429_gives_up_after_max_retries(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(429))
+
+    with pytest.raises(ConnectionError, match="rate-limiting"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_openai_chat_completion_429_with_insufficient_quota_reports_a_billing_issue(monkeypatch):
+    """A 429 with error.type "insufficient_quota" means no credits/payment
+    method on the account - waiting and retrying can never fix that, so the
+    message must say so distinctly from a genuine rate limit (confirmed
+    real-world case: a fresh OpenAI account with no billing set up)."""
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(
+            429, {"error": {"message": "You exceeded your current quota, please check your plan and billing details.", "type": "insufficient_quota"}}
+        ),
+    )
+
+    with pytest.raises(ConnectionError, match="BILLING issue") as exc_info:
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+    assert "platform.openai.com/account/billing" in str(exc_info.value)
+
+
+def test_openai_chat_completion_429_without_quota_type_reports_a_plain_rate_limit(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(429, {"error": {"message": "Rate limit reached for requests", "type": "requests"}}),
+    )
+
+    with pytest.raises(ConnectionError) as exc_info:
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+    assert "BILLING issue" not in str(exc_info.value)
+    assert "account/limits" in str(exc_info.value)
+
+
+def test_openai_chat_completion_429_insufficient_quota_skips_wasted_retries(monkeypatch):
+    """Retrying a billing problem can never succeed - the call should fail
+    on the FIRST attempt instead of burning all MAX_429_RETRIES (and their
+    backoff delays) on something no amount of waiting fixes."""
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    calls = []
+
+    def _fake_post(*a, **k):
+        calls.append(1)
+        return _FakeResponse(429, {"error": {"message": "no credits", "type": "insufficient_quota"}})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    with pytest.raises(ConnectionError, match="BILLING issue"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+    assert len(calls) == 1
+
+
+def test_openai_chat_completion_401_reports_a_bad_api_key(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(401))
+
+    with pytest.raises(ConnectionError, match="rejected the OPENAI_API_KEY"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_openai_chat_completion_404_reports_unknown_model(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(404))
+
+    with pytest.raises(LookupError, match="doesn't recognize model"):
+        llm_client.chat_completion([], [], model="bogus-model", provider="openai")
+
+
+def test_openai_chat_completion_arbitrary_error_surfaces_the_nested_message(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(500, {"error": {"message": "server had an error", "type": "server_error"}}),
+    )
+
+    with pytest.raises(ConnectionError, match="server had an error"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_openai_chat_completion_falls_back_to_response_text_for_malformed_error_body(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(500, text="upstream failure"))
+
+    with pytest.raises(ConnectionError, match="upstream failure"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_generate_text_passes_provider_through_to_openai(monkeypatch):
+    monkeypatch.setenv(llm_client.OPENAI_API_KEY_ENV_VAR, "sk-test-123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "generated"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.generate_text("write a test", model="gpt-4o-mini", provider="openai")
+
+    assert result == "generated"
+    assert captured["url"] == llm_client.OPENAI_CHAT_URL

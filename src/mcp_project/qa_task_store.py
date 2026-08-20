@@ -22,7 +22,14 @@ class QATask(BaseModel):
     task_id: str
     project_id: str
     status: str = "running"  # "running" | "completed" | "failed" | "cancelled"
-    steps: list[str] = Field(default_factory=list)
+    # Untyped list, not list[str]: QA/bug-scan tasks append plain string
+    # step messages, but web/app.py's chat task (a third QATaskStore
+    # instance, id_prefix="chat-task") appends structured {"type": ...}
+    # event dicts instead, so the frontend can render live "thinking"/
+    # tool-call progress instead of one opaque wait. Purely additive -
+    # QA/bug-scan behavior is unchanged, this only widens what's ALSO
+    # accepted.
+    steps: list = Field(default_factory=list)
     result: dict | None = None
     error: str | None = None
     cancel_requested: bool = False
@@ -37,17 +44,24 @@ class QATaskStore:
     """Owns the collection of background QA task runs. Every method takes
     the same lock and get() returns a deep copy, so a reader never observes
     a half-mutated task while the background worker thread is appending a
-    step or marking completion."""
+    step or marking completion.
 
-    def __init__(self) -> None:
+    Despite the name, QATask's shape (status/steps/result/error/
+    cancel_requested) is entirely generic - a second instance, with
+    id_prefix="bug-scan-task", backs the project-wide bug scan's background
+    tasks too (see code_review_scan.py/server.py), rather than a duplicate
+    store class for what is exactly the same lifecycle."""
+
+    def __init__(self, id_prefix: str = "qa-task") -> None:
         self._tasks: dict[str, QATask] = {}
         self._counter = 0
         self._lock = threading.Lock()
+        self._id_prefix = id_prefix
 
     def create(self, project_id: str) -> QATask:
         with self._lock:
             self._counter += 1
-            task = QATask(task_id=f"qa-task-{self._counter}", project_id=project_id)
+            task = QATask(task_id=f"{self._id_prefix}-{self._counter}", project_id=project_id)
             self._tasks[task.task_id] = task
             return task.model_copy(deep=True)
 
@@ -56,11 +70,24 @@ class QATaskStore:
             task = self._get_locked(task_id)
             return task.model_copy(deep=True)
 
-    def append_step(self, task_id: str, message: str) -> None:
+    def append_step(self, task_id: str, message) -> None:
         with self._lock:
             task = self._tasks.get(task_id)
             if task is not None:
                 task.steps.append(message)
+
+    def update_partial_result(self, task_id: str, result: dict) -> None:
+        """Fire-and-forget, like append_step - publishes a task's current
+        IN-PROGRESS result (e.g. findings gathered so far) WITHOUT changing
+        status away from "running", so a poller sees real partial progress
+        instead of nothing until the task fully completes. Silently no-ops
+        for an unknown task_id, same as append_step - the background worker
+        thread calling this must never crash the whole run just because,
+        say, the task was somehow already cleared."""
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if task is not None:
+                task.result = result
 
     def is_cancel_requested(self, task_id: str) -> bool:
         with self._lock:
@@ -90,5 +117,5 @@ class QATaskStore:
     def _get_locked(self, task_id: str) -> QATask:
         task = self._tasks.get(task_id)
         if task is None:
-            raise QATaskNotFoundError(f"No QA task with id '{task_id}'")
+            raise QATaskNotFoundError(f"No task with id '{task_id}'")
         return task
