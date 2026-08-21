@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import time  # noqa: F401 - kept so `chat_bridge.time.sleep` stays monkeypatchable (see llm_client.py's docstring)
 from pathlib import Path
 from typing import Callable
@@ -53,6 +54,15 @@ MAX_TOOL_HOPS = 20
 _NO_OP_PROGRESS: Callable[[dict], None] = lambda event: None  # noqa: E731
 
 
+# Every provider that needs a real API key, beyond Ollama (which needs none
+# to reach a local install - a cloud-proxied ':cloud' model still goes
+# through `ollama signin`, not an env var). Kept as one list so a future
+# provider's key only needs adding here, not re-derived at each call site.
+_FORWARDED_API_KEY_ENV_VARS = (
+    llm_client.OPENAI_API_KEY_ENV_VAR, llm_client.GROK_API_KEY_ENV_VAR, llm_client.GROQ_API_KEY_ENV_VAR,
+)
+
+
 def mcp_server_env() -> dict[str, str]:
     """Extra environment variables the spawned MCP server subprocess
     (mcp_project.server, launched via stdio_client in web/app.py and
@@ -62,16 +72,17 @@ def mcp_server_env() -> dict[str, str]:
     mcp.client.stdio.get_default_environment() deliberately passes only a
     small safe allowlist (PATH, TEMP, USERNAME, ...) to the child process -
     NOT the parent's full environment - specifically so secrets aren't
-    leaked to a spawned server by accident. That means OPENAI_API_KEY being
-    set in your shell has NO effect on the subprocess unless explicitly
-    forwarded here - confirmed as the real cause of "OPENAI_API_KEY is not
-    set" errors from MCP-tool-routed calls (start_qa_task,
+    leaked to a spawned server by accident. That means OPENAI_API_KEY/
+    XAI_API_KEY/GROQ_API_KEY being set in your shell has NO effect on the
+    subprocess unless explicitly forwarded here - confirmed as the real
+    cause of "OPENAI_API_KEY is not set" (and, identically, "XAI_API_KEY is
+    not set") errors from MCP-tool-routed calls (start_qa_task,
     start_bug_scan_task, test_project) even with the key correctly set and
     visible via `echo $env:OPENAI_API_KEY` in the same terminal. Only
-    forwards the one key actually needed, not the whole environment - keeps
-    the SDK's minimal-inheritance intent instead of undoing it wholesale."""
-    value = os.environ.get(llm_client.OPENAI_API_KEY_ENV_VAR)
-    return {llm_client.OPENAI_API_KEY_ENV_VAR: value} if value else {}
+    forwards the keys actually used by a supported provider, not the whole
+    environment - keeps the SDK's minimal-inheritance intent instead of
+    undoing it wholesale."""
+    return {name: value for name in _FORWARDED_API_KEY_ENV_VARS if (value := os.environ.get(name))}
 
 # --- debug logging: every turn, every hop, every tool call, to a file ---
 #
@@ -87,7 +98,7 @@ MAX_LOG_FIELD_CHARS = 500  # keep entries scannable - this is a debug trail, not
 
 logger = logging.getLogger("mcp_project.chat_bridge")
 logger.setLevel(logging.INFO)
-
+   
 
 def configure_logging(log_path: Path = DEFAULT_LOG_PATH) -> Path:
     """Attaches a file handler to this module's logger - call once at
@@ -114,6 +125,35 @@ def _log_field(value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, default=str)
     text = text.replace("\n", " ")
     return text if len(text) <= MAX_LOG_FIELD_CHARS else text[:MAX_LOG_FIELD_CHARS] + "...(truncated)"
+
+
+# A tool call's raw result gets fed back into `messages` for the model's
+# OWN reasoning on the next hop - unlike MAX_LOG_FIELD_CHARS above (which
+# only affects debug-log readability), this directly costs real token
+# budget on every SUBSEQUENT hop of the same turn too, since ask_ollama
+# resends the whole `messages` history each hop. Confirmed a real problem:
+# once large-file chunking (code_review_scan.py) made bug scans thorough
+# enough to stop skipping files, a completed scan's JSON result (many
+# findings, many progress steps) grew large enough to blow a free-tier
+# provider's per-minute token cap on its own - on the hop right after the
+# tool call itself had already succeeded. Only the copy fed back to the
+# model is capped here; tool_events/progress() in run_chat_turn always
+# carry the FULL, untruncated result, so the UI and the caller still see
+# everything real regardless of what the model itself gets shown.
+MAX_TOOL_RESULT_CHARS_FOR_MODEL = 2500
+
+
+def _truncate_tool_result_for_model(result_text: str) -> str:
+    if len(result_text) <= MAX_TOOL_RESULT_CHARS_FOR_MODEL:
+        return result_text
+    omitted = len(result_text) - MAX_TOOL_RESULT_CHARS_FOR_MODEL
+    return (
+        f"{result_text[:MAX_TOOL_RESULT_CHARS_FOR_MODEL]}\n"
+        f"...(truncated - {omitted} more characters not shown here, only to keep the request size down. "
+        "The full result was already delivered to the user directly - summarize from what's shown above; "
+        "do not apologize for or mention this truncation.)"
+    )
+
 
 SYSTEM_PROMPT = (
     "You are a coding assistant with access to tools for investigating software "
@@ -275,6 +315,172 @@ async def ask_ollama(
     return await asyncio.to_thread(llm_client.chat_completion, messages, tools, model, provider)
 
 
+# --- per-turn tool filtering ---
+#
+# Every turn used to send the model ALL 77 of this project's MCP tools'
+# full JSON schemas, every time - measured at ~12,101 tokens, plus a
+# ~2,187 token system prompt, ~14,288 tokens of fixed overhead before the
+# user's own message is even counted. That alone exceeds free-tier
+# tokens-per-minute caps on cloud providers (confirmed: Groq's 8K TPM cap
+# on gpt-oss-20b/120b and qwen3.6-27b, all hit by a single plain "Hi").
+#
+# Fix: only send the tool categories relevant to what's actually being
+# asked, keyword-matched the same way investigators.py's
+# BugInvestigator/MLInvestigator already do (word-boundary regex against a
+# keyword set - the bug/ml keyword sets below are lifted directly from
+# there for consistency, not reinvented).
+#
+# This project tried something related once before ("tool filtering /
+# sticky context / low temperature", per a surviving comment in
+# tests/test_chat_bridge.py) and removed it when the chat loop's model
+# moved off unreliable qwen2.5:3b. No implementation of that survives to
+# reverse-engineer - this is a fresh design.
+_WORD_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9_]*")
+
+
+def _matches(text: str, keywords: frozenset) -> bool:
+    words = {w.lower() for w in _WORD_RE.findall(text)}
+    return bool(words & keywords)
+
+
+# Always included, regardless of keywords - basic project registry.
+_CORE_TOOLS = frozenset({
+    "register_project", "list_projects", "get_project", "remove_project",
+    "scan_project", "get_project_structure", "get_project_profile",
+})
+
+# category -> (keywords, tool_names). Every one of the 77 MCP tools this
+# server registers belongs to exactly one category here (plus _CORE_TOOLS).
+_TOOL_CATEGORIES: dict[str, tuple[frozenset, frozenset]] = {
+    "code_search_git": (
+        frozenset({
+            "code", "file", "files", "search", "symbol", "symbols", "function", "class",
+            "git", "commit", "commits", "diff", "history", "changed", "changes", "read",
+        }),
+        frozenset({
+            "search_code", "read_project_file", "find_symbol", "find_references",
+            "get_git_status", "get_git_log", "get_git_commit", "get_git_diff", "get_changed_files",
+        }),
+    ),
+    "testing_qa": (
+        frozenset({"test", "tests", "testing", "pytest", "unittest", "qa", "suite", "coverage"}),
+        frozenset({
+            "discover_tests", "list_test_files", "list_test_cases", "get_test_case",
+            "write_test_file", "run_test", "run_test_file", "run_test_suite",
+            "get_test_output", "get_test_failure", "get_stack_trace", "get_test_history",
+            "compare_test_runs", "investigate_test_failure", "test_project",
+            "start_qa_task", "get_qa_task_status", "stop_qa_task",
+        }),
+    ),
+    # Deliberately ONE combined category, not two: start_bug_investigation
+    # (a described symptom) and start_bug_scan_task (a general project-wide
+    # check) both key on "bug", and their keyword sets overlap too much to
+    # reliably split - bug_service.py's own self-flagging limitation
+    # (added earlier this session) already protects against the wrong one
+    # being picked, so filtering doesn't need to get this exactly right.
+    "bug": (
+        frozenset({
+            "bug", "bugs", "error", "errors", "fail", "fails", "failing", "crash", "crashing",
+            "exception", "500", "api", "service", "endpoint", "broken", "incident",
+            "scan", "vulnerability", "vulnerabilities", "security", "audit",
+        }),
+        frozenset({
+            "start_bug_investigation", "get_bug_context", "find_related_code", "get_related_tests",
+            "get_error_logs", "get_recent_code_changes", "build_bug_timeline",
+            "start_bug_scan_task", "get_bug_scan_task_status", "stop_bug_scan_task",
+        }),
+    ),
+    # Keywords mostly mirror investigators.py's MLInvestigator.keywords,
+    # EXCEPT "run" is deliberately dropped: there, a stray extra
+    # investigator activating just means gathering some extra (harmless)
+    # evidence in a fully deterministic pipeline. Here it means sending an
+    # entire extra category's token cost on every turn - confirmed for
+    # real: "run the test suite" (testing_qa's own natural phrasing)
+    # pulled in all of ml_investigation + its unified_investigation
+    # ride-along purely because of the word "run", pushing a simple,
+    # common single-topic turn over the 8K budget this feature exists to
+    # stay under. The remaining keywords are specific enough on their own
+    # (mlflow, experiment, dataset, metric, ...) that dropping "run" loses
+    # no real coverage.
+    "ml_investigation": (
+        frozenset({
+            "ml", "model", "experiment", "experiments", "f1", "accuracy", "metric", "metrics",
+            "mlflow", "dataset", "regression", "performance", "degrade", "degraded",
+        }),
+        frozenset({
+            "detect_ml_project", "list_experiments", "get_experiment", "list_runs", "get_run",
+            "get_run_metrics", "get_run_parameters", "get_run_artifacts", "get_dataset_information",
+            "get_model_information", "get_feature_schema", "compare_runs", "investigate_ml_experiment",
+        }),
+    ),
+    "unified_investigation": (
+        frozenset({"investigate", "investigation", "root", "cause", "evidence", "timeline", "graph"}),
+        frozenset({"investigate", "get_investigation_graph", "trace_evidence"}),
+    ),
+    "slack": (
+        frozenset({"slack"}),
+        frozenset({"connect_slack_account", "get_slack_connection_status", "send_slack_message"}),
+    ),
+    "teams": (
+        frozenset({"teams", "msteams"}),
+        frozenset({"connect_teams_account", "get_teams_connection_status", "send_teams_message"}),
+    ),
+    "github": (
+        frozenset({"github", "repo", "repos", "repository", "pull", "pr", "issue", "issues"}),
+        frozenset({
+            "github_get_repo", "github_list_repos", "github_read_file", "github_write_file",
+            "github_list_issues", "github_create_issue", "github_comment_on_issue",
+            "github_list_pull_requests", "github_get_pull_request", "github_create_pull_request",
+            "github_comment_on_pull_request",
+        }),
+    ),
+}
+
+# investigate() is explicitly the cross-domain umbrella over bug+ML (its
+# own flagship test spans exactly those two domains) - rides along
+# whenever either is triggered. Deliberately NOT tied to testing_qa too:
+# that category already has investigate_test_failure for the equivalent
+# case, and adding unified_investigation everywhere would erode the token
+# savings on the common "just run my tests" turn.
+_RIDE_ALONG = {"bug": {"unified_investigation"}, "ml_investigation": {"unified_investigation"}}
+
+# Used only when NO category's keywords match anything in the conversation
+# at all (e.g. "hello") - "bug" is this project's own most common use
+# case, so this keeps even a totally generic turn around ~5,800 tokens
+# instead of falling back to the full 77-tool list.
+_FALLBACK_CATEGORIES = frozenset({"bug", "unified_investigation"})
+
+
+def _select_tools_for_turn(messages: list[dict], ollama_tools: list[dict]) -> list[dict]:
+    """Filters `ollama_tools` (the full candidate set) down to just the
+    categories relevant to this conversation so far.
+
+    Matches against EVERY user-role message in `messages`, not just the
+    current one - a category triggered earlier in the conversation stays
+    available for the rest of it. This matters for follow-up polling: "check
+    my project for bugs" (turn 1) returns a task_id; "what's the status?"
+    (turn 2) shares no keywords with "bug" at all, but still needs
+    get_bug_scan_task_status to be reachable. Matching only the current
+    message would silently break that."""
+    conversation_text = " ".join(
+        m["content"] for m in messages if m.get("role") == "user" and isinstance(m.get("content"), str)
+    )
+
+    selected_categories = {
+        name for name, (keywords, _tools) in _TOOL_CATEGORIES.items() if _matches(conversation_text, keywords)
+    }
+    if not selected_categories:
+        selected_categories = set(_FALLBACK_CATEGORIES)
+    for category in list(selected_categories):
+        selected_categories |= _RIDE_ALONG.get(category, set())
+
+    selected_tool_names = set(_CORE_TOOLS)
+    for category in selected_categories:
+        selected_tool_names |= _TOOL_CATEGORIES[category][1]
+
+    return [t for t in ollama_tools if t["function"]["name"] in selected_tool_names]
+
+
 async def run_chat_turn(
     session: ClientSession,
     ollama_tools: list[dict],
@@ -296,16 +502,26 @@ async def run_chat_turn(
     caller (web/app.py's background chat task) surface live turn progress
     instead of the whole turn being one opaque wait. Defaults to a no-op,
     so scripts/chat_with_mcp.py and every existing caller needs zero
-    changes."""
+    changes.
+
+    `ollama_tools` is the FULL candidate set, not necessarily what the
+    model actually sees - see _select_tools_for_turn: this turn (and every
+    hop within it, since the selection is made once up front) only gets
+    the tool categories relevant to the conversation so far, to stay under
+    cloud providers' free-tier token-per-minute caps."""
     turn_start = time.monotonic()
     messages.append({"role": "user", "content": user_input})
     tool_events: list[dict] = []
-    logger.info("TURN START model=%s tools_offered=%d user_input=%s", model, len(ollama_tools), _log_field(user_input))
+    selected_tools = _select_tools_for_turn(messages, ollama_tools)
+    logger.info(
+        "TURN START model=%s tools_selected=%d tools_total=%d user_input=%s",
+        model, len(selected_tools), len(ollama_tools), _log_field(user_input),
+    )
 
     for hop in range(1, MAX_TOOL_HOPS + 1):
         hop_start = time.monotonic()
         progress({"type": "thinking"})
-        assistant_message = await ask_ollama(messages, ollama_tools, model=model, provider=provider)
+        assistant_message = await ask_ollama(messages, selected_tools, model=model, provider=provider)
         hop_seconds = round(time.monotonic() - hop_start, 2)
         messages.append(assistant_message)
 
@@ -337,7 +553,7 @@ async def run_chat_turn(
             )
             tool_events.append({"name": name, "arguments": arguments, "result": result_text})
             progress({"type": "tool_call", "name": name, "arguments": arguments, "result": result_text})
-            tool_reply = {"role": "tool", "content": result_text, "name": name}
+            tool_reply = {"role": "tool", "content": _truncate_tool_result_for_model(result_text), "name": name}
             if call.get("id"):
                 # OpenAI's API rejects a follow-up request unless every
                 # "tool" message names the call it's answering - Ollama

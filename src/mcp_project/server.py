@@ -384,18 +384,24 @@ def create_server(
         pulled) - local models never hit that limit. provider stays
         'ollama' for ANY Ollama-hosted model - local (e.g. 'qwen2.5:3b') or
         Ollama's own cloud-proxied ones (e.g. 'minimax-m3:cloud', needs a
-        working `ollama signin` session on the server) - only pass
-        provider='openai' (with a real OpenAI model name, e.g.
-        'gpt-4o-mini') to use OpenAI's API instead, which requires
-        OPENAI_API_KEY to be set on the server. If the user asks for a
-        specific model/provider, honor it - it's independent of whatever
+        working `ollama signin` session on the server). For a direct cloud
+        API instead, pass provider='openai' (a real OpenAI model name, e.g.
+        'gpt-4o-mini' - requires OPENAI_API_KEY), provider='grok' (a real
+        xAI model name, e.g. 'grok-4.6' - requires XAI_API_KEY), or
+        provider='groq' (a real Groq-hosted model name, e.g.
+        'openai/gpt-oss-120b' - requires GROQ_API_KEY; note Groq is a
+        DIFFERENT service from Grok/xAI, despite the similar name). If
+        the user asks for a specific model/provider, honor it - it's independent of whatever
         model is driving this chat conversation."""
         if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
             raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
         if max_generated_tests < 0:
             raise ValueError("max_generated_tests must not be negative")
-        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
-            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
 
         project = registry.get(project_id)
         report = qa_orchestrator.run_qa_workflow(
@@ -431,14 +437,20 @@ def create_server(
         and don't need progress or cancellation. provider stays 'ollama' for
         any Ollama-hosted model, local or cloud-proxied (e.g.
         'minimax-m3:cloud', needs a working `ollama signin` session); pass
-        provider='openai' with a real OpenAI model name instead to use
-        OpenAI's API - requires OPENAI_API_KEY to be set."""
+        provider='openai', provider='grok', or provider='groq' with a real
+        model name for that provider instead to use OpenAI's, xAI's, or
+        Groq's API directly (Groq is a different service from Grok/xAI,
+        despite the similar name) - requires OPENAI_API_KEY, XAI_API_KEY,
+        or GROQ_API_KEY (respectively) to be set."""
         if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
             raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
         if max_generated_tests < 0:
             raise ValueError("max_generated_tests must not be negative")
-        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
-            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
 
         project = registry.get(project_id)
         task = qa_task_store.create(project.project_id)
@@ -507,7 +519,14 @@ def create_server(
         changes, timeline, evidence, and a deterministic root-cause assessment
         - and returns the complete BugInvestigationReport. Use the investigation_id
         in the response with get_bug_context/find_related_code/etc. to re-inspect
-        any single stage afterward."""
+        any single stage afterward.
+
+        This tool needs an actual observed incident to correlate - an error
+        message, a failing endpoint, or other described unexpected behavior.
+        For a general "check my whole project for bugs" request with no
+        specific symptom described, use start_bug_scan_task instead; if no
+        symptom is found here, the report's limitations will say so and point
+        you at that tool."""
         project = registry.get(project_id)
         report = bug_service.investigate(
             Path(project.path),
@@ -566,15 +585,21 @@ def create_server(
         pass any other Ollama-hosted model name in `model` (local or
         cloud-proxied like 'minimax-m3:cloud' - needs a working
         `ollama signin` session on the server) while leaving provider='ollama',
-        or pass provider='openai' with a real OpenAI model name (e.g.
-        model='gpt-4o-mini') - requires OPENAI_API_KEY to be set on the
-        server. If the user asks to use a specific model/provider for the
+        or pass provider='openai' (e.g. model='gpt-4o-mini', requires
+        OPENAI_API_KEY), provider='grok' (e.g. model='grok-4.6', requires
+        XAI_API_KEY), or provider='groq' (e.g. model='openai/gpt-oss-120b',
+        requires GROQ_API_KEY - Groq is a different service from Grok/xAI,
+        despite the similar name) for a direct cloud API instead. If the
+        user asks to use a specific model/provider for the
         scan, honor it even if it differs from the chat's own current
         model/provider - they're independent settings."""
         if max_files < 1:
             raise ValueError("max_files must be at least 1")
-        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI):
-            raise ValueError(f"provider must be '{llm_client.PROVIDER_OLLAMA}' or '{llm_client.PROVIDER_OPENAI}', got '{provider}'")
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
 
         project = registry.get(project_id)
         task = bug_scan_task_store.create(project.project_id)

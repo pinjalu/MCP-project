@@ -142,7 +142,7 @@
     text-transform: uppercase;
     color: var(--ink-faint);
   }
-  .header-controls { display: flex; align-items: center; gap: 14px; }
+  .header-controls { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
 
   #qa-toggle {
     background: transparent;
@@ -160,6 +160,36 @@
   }
   #qa-toggle:hover { color: var(--ink); border-color: var(--ink-faint); }
   #qa-toggle[aria-expanded="true"] { color: var(--accent); border-color: var(--accent); }
+
+  /* --- chat model provider: always-visible button group, header --- */
+  #chat-provider-group { display: flex; gap: 4px; }
+  .provider-btn {
+    background: transparent;
+    color: var(--ink-muted);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 5px 10px;
+    font-family: var(--mono);
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: color 0.12s, border-color 0.12s, background 0.12s;
+  }
+  .provider-btn:hover { color: var(--ink); border-color: var(--ink-faint); }
+  .provider-btn[aria-pressed="true"] { color: var(--accent-ink); background: var(--accent); border-color: var(--accent); }
+  #chat-model {
+    background: var(--ground);
+    color: var(--ink);
+    border: 1px solid var(--line);
+    border-radius: 5px;
+    padding: 5px 9px;
+    font-size: 11.5px;
+    font-family: var(--mono);
+    width: 148px;
+  }
+  #chat-model:focus { border-color: var(--accent); }
 
   #status {
     font-family: var(--mono);
@@ -558,6 +588,14 @@
       <span class="brand-sub">Project Console</span>
     </div>
     <div class="header-controls">
+      <div id="chat-provider-group" role="group" aria-label="Chat model provider">
+        <button type="button" class="provider-btn" data-provider="" title="Use whatever the server itself is configured with">Default</button>
+        <button type="button" class="provider-btn" data-provider="ollama" title="Local or cloud-proxied via Ollama">Ollama</button>
+        <button type="button" class="provider-btn" data-provider="openai" title="Requires OPENAI_API_KEY on the server">OpenAI</button>
+        <button type="button" class="provider-btn" data-provider="grok" title="Requires XAI_API_KEY on the server">Grok</button>
+        <button type="button" class="provider-btn" data-provider="groq" title="Requires GROQ_API_KEY on the server - a different service from Grok/xAI">Groq</button>
+      </div>
+      <input type="text" id="chat-model" placeholder="model" title="Model name for the selected provider - applies to every message you send from now on, persisted in this browser" />
       <button id="qa-toggle" type="button" aria-expanded="false" aria-controls="qa-panel">Run Tests</button>
       <div id="status" role="status"><span class="dot"></span><span id="status-text">connecting…</span></div>
     </div>
@@ -576,10 +614,12 @@
         <label>Provider <select id="qa-provider">
           <option value="ollama" selected>Ollama (local)</option>
           <option value="openai">OpenAI</option>
+          <option value="grok">Grok (xAI)</option>
+          <option value="groq">Groq</option>
         </select></label>
         <label>Model <input type="text" id="qa-model" placeholder="provider default" /></label>
       </div>
-      <div id="qa-provider-hint" class="qa-hint" hidden>Requires OPENAI_API_KEY to be set on the server, and a real OpenAI model name (e.g. gpt-4o-mini) in the Model field.</div>
+      <div id="qa-provider-hint" class="qa-hint" hidden></div>
       <div class="qa-actions">
         <button id="qa-run" type="button">Run</button>
         <button id="qa-stop" type="button" disabled>Stop</button>
@@ -608,6 +648,53 @@ const statusText = document.getElementById('status-text');
 
 let sessionId = localStorage.getItem('mcp_chat_session_id') || null;
 let busy = false;
+
+// --- Chat model provider: always-visible header buttons, persisted in
+// localStorage, resent on every message - so switching away from a
+// rate-limited/unavailable provider (Ollama cloud quota, missing API key,
+// etc.) never needs a server restart, just click a different button.
+// Empty string = "use whatever the server itself is configured with"
+// (chat_bridge.DEFAULT_MODEL/DEFAULT_PROVIDER), not a hardcoded fallback
+// baked into this page. Clicking a provider button also fills the model
+// field with that provider's own default model, so picking a provider is
+// a single click - the field stays free-text for anyone who wants a
+// different model.
+const chatProviderButtons = [...document.querySelectorAll('#chat-provider-group .provider-btn')];
+const chatModelInput = document.getElementById('chat-model');
+const CHAT_PROVIDER_DEFAULT_MODELS = {
+  '': '',
+  ollama: 'minimax-m3:cloud',
+  openai: 'gpt-4o-mini',
+  grok: 'grok-4.6',
+  groq: 'openai/gpt-oss-120b',
+};
+
+let chatProvider = localStorage.getItem('mcp_chat_provider') || '';
+chatModelInput.value = localStorage.getItem('mcp_chat_model') || '';
+
+function markActiveChatProviderButton() {
+  for (const btn of chatProviderButtons) {
+    btn.setAttribute('aria-pressed', String(btn.dataset.provider === chatProvider));
+  }
+}
+markActiveChatProviderButton();
+
+for (const btn of chatProviderButtons) {
+  btn.addEventListener('click', () => {
+    if (btn.dataset.provider === chatProvider) return;
+    chatProvider = btn.dataset.provider;
+    localStorage.setItem('mcp_chat_provider', chatProvider);
+    chatModelInput.value = CHAT_PROVIDER_DEFAULT_MODELS[chatProvider] || '';
+    localStorage.setItem('mcp_chat_model', chatModelInput.value);
+    markActiveChatProviderButton();
+    refreshStatus();
+  });
+}
+
+chatModelInput.addEventListener('change', () => {
+  localStorage.setItem('mcp_chat_model', chatModelInput.value.trim());
+  refreshStatus();
+});
 
 function scrollToBottom() {
   window.scrollTo(0, document.body.scrollHeight);
@@ -849,7 +936,13 @@ async function refreshStatus() {
     const data = await res.json();
     if (data.connected) {
       statusEl.className = 'connected';
-      statusText.textContent = `${data.tool_count} tools · ${data.model}`;
+      // Show whatever the user has actually picked with the header's
+      // provider buttons, if anything - the server's own default
+      // (data.model) is only shown as a fallback for the "Default" button.
+      const pickedProvider = chatProvider;
+      const pickedModel = chatModelInput.value.trim();
+      const modelLabel = pickedProvider ? `${pickedModel || '(default model)'} via ${pickedProvider}` : data.model;
+      statusText.textContent = `${data.tool_count} tools · ${modelLabel}`;
     } else {
       statusEl.className = '';
       statusText.textContent = 'connecting…';
@@ -890,7 +983,12 @@ async function send() {
     const startRes = await apiFetch('/api/chat/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ session_id: sessionId, message: text }),
+      body: JSON.stringify({
+        session_id: sessionId,
+        message: text,
+        ...(chatProvider ? { provider: chatProvider } : {}),
+        ...(chatModelInput.value.trim() ? { model: chatModelInput.value.trim() } : {}),
+      }),
     });
 
     if (!startRes.ok) {
@@ -1007,8 +1105,16 @@ qaToggleBtn.addEventListener('click', () => {
   if (!qaPanel.hidden) qaLoadProjects();
 });
 
+const QA_PROVIDER_HINTS = {
+  openai: 'Requires OPENAI_API_KEY to be set on the server, and a real OpenAI model name (e.g. gpt-4o-mini) in the Model field.',
+  grok: 'Requires XAI_API_KEY to be set on the server, and a real Grok model name (e.g. grok-4.6) in the Model field.',
+  groq: 'Requires GROQ_API_KEY to be set on the server (a different service from Grok/xAI), and a real Groq-hosted model name (e.g. openai/gpt-oss-120b) in the Model field.',
+};
+
 qaProviderSelect.addEventListener('change', () => {
-  qaProviderHint.hidden = qaProviderSelect.value !== 'openai';
+  const hint = QA_PROVIDER_HINTS[qaProviderSelect.value];
+  qaProviderHint.textContent = hint || '';
+  qaProviderHint.hidden = !hint;
 });
 
 function qaAddStep(text) {

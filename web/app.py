@@ -81,6 +81,8 @@ app = FastAPI(title="MCP Project Chat", lifespan=lifespan)
 class ChatStartRequest(BaseModel):
     session_id: str | None = None
     message: str
+    model: str | None = None
+    provider: str | None = None
 
 
 class RunTestsRequest(BaseModel):
@@ -146,7 +148,14 @@ async def start_chat(req: ChatStartRequest):
     visibility for that whole time - indistinguishable from a hang. Poll
     get_chat_status(task_id) for live progress (a "thinking" event per hop,
     a "tool_call" event per resolved tool call - see chat_bridge.run_chat_turn's
-    progress parameter) and the final reply/tool_calls once done."""
+    progress parameter) and the final reply/tool_calls once done.
+
+    model/provider, when given, override the server's own default for just
+    this turn - the frontend persists the user's choice in localStorage
+    (see the header's Model picker) and resends it on every message, so a
+    provider outage (Ollama cloud quota, etc.) doesn't require a server
+    restart to work around anymore - just pick a different provider in the
+    UI."""
     if "session" not in _state:
         raise HTTPException(503, "The MCP server isn't connected yet - try again in a moment.")
 
@@ -154,11 +163,14 @@ async def start_chat(req: ChatStartRequest):
     messages = _conversations.setdefault(session_id, [{"role": "system", "content": chat_bridge.SYSTEM_PROMPT}])
     chat_task_store: QATaskStore = _state["chat_task_store"]
     task = chat_task_store.create(session_id)
+    model = req.model or chat_bridge.DEFAULT_MODEL
+    provider = req.provider or chat_bridge.DEFAULT_PROVIDER
 
     async def _run_chat_turn_task() -> None:
         try:
             reply, tool_events = await chat_bridge.run_chat_turn(
                 _state["session"], _state["ollama_tools"], messages, req.message,
+                model=model, provider=provider,
                 progress=lambda event: chat_task_store.append_step(task.task_id, event),
             )
             chat_task_store.mark_completed(task.task_id, {"reply": reply, "tool_calls": tool_events})

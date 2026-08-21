@@ -375,3 +375,223 @@ def test_generate_text_passes_provider_through_to_openai(monkeypatch):
 
     assert result == "generated"
     assert captured["url"] == llm_client.OPENAI_CHAT_URL
+
+
+# --- Grok (xAI) provider - shares _openai_compatible_chat_completion with OpenAI ---
+
+
+def test_grok_chat_completion_raises_a_clear_error_when_api_key_missing(monkeypatch):
+    monkeypatch.delenv(llm_client.GROK_API_KEY_ENV_VAR, raising=False)
+
+    with pytest.raises(ConnectionError, match="XAI_API_KEY") as exc_info:
+        llm_client.chat_completion([], [], model="grok-2-latest", provider="grok")
+    assert "provider='grok'" in str(exc_info.value)
+
+
+def test_grok_chat_completion_sends_bearer_auth_to_the_grok_url(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.chat_completion([{"role": "user", "content": "hi"}], [], model="grok-2-latest", provider="grok")
+
+    assert result == {"role": "assistant", "content": "hi"}
+    assert captured["url"] == llm_client.GROK_CHAT_URL
+    assert captured["headers"]["Authorization"] == "Bearer xai-test-123"
+    assert "tools" not in captured["json"]
+
+
+def test_grok_chat_completion_retries_on_429_then_succeeds(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    responses = iter([_FakeResponse(429), _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "ok"}}]})])
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: next(responses))
+
+    result = llm_client.chat_completion([], [], model="grok-2-latest", provider="grok")
+
+    assert result["content"] == "ok"
+
+
+def test_grok_chat_completion_429_with_insufficient_quota_reports_a_billing_issue(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(429, {"error": {"message": "You exceeded your current quota", "type": "insufficient_quota"}}),
+    )
+
+    with pytest.raises(ConnectionError, match="BILLING issue") as exc_info:
+        llm_client.chat_completion([], [], model="grok-2-latest", provider="grok")
+    assert "Grok account" in str(exc_info.value)
+
+
+def test_grok_chat_completion_401_reports_a_bad_api_key(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(401))
+
+    with pytest.raises(ConnectionError, match="rejected the XAI_API_KEY"):
+        llm_client.chat_completion([], [], model="grok-2-latest", provider="grok")
+
+
+def test_grok_chat_completion_404_reports_unknown_model(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(404))
+
+    with pytest.raises(LookupError, match="Grok doesn't recognize model"):
+        llm_client.chat_completion([], [], model="bogus-model", provider="grok")
+
+
+def test_grok_chat_completion_arbitrary_error_surfaces_the_nested_message(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(500, {"error": {"message": "server had an error", "type": "server_error"}}),
+    )
+
+    with pytest.raises(ConnectionError, match="server had an error"):
+        llm_client.chat_completion([], [], model="grok-2-latest", provider="grok")
+
+
+def test_generate_text_passes_provider_through_to_grok(monkeypatch):
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "generated"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.generate_text("write a test", model="grok-2-latest", provider="grok")
+
+    assert result == "generated"
+    assert captured["url"] == llm_client.GROK_CHAT_URL
+
+
+def test_openai_and_grok_are_independent_providers(monkeypatch):
+    """Setting only the Grok key must not accidentally satisfy an OpenAI
+    call, or vice versa - each provider's own env var gate is independent."""
+    monkeypatch.delenv(llm_client.OPENAI_API_KEY_ENV_VAR, raising=False)
+    monkeypatch.setenv(llm_client.GROK_API_KEY_ENV_VAR, "xai-test-123")
+
+    with pytest.raises(ConnectionError, match="OPENAI_API_KEY"):
+        llm_client.chat_completion([], [], model="gpt-4o-mini", provider="openai")
+
+
+def test_chat_completion_rejects_a_genuine_unknown_provider():
+    with pytest.raises(ValueError, match="Unknown provider"):
+        llm_client.chat_completion([], [], provider="anthropic")
+
+
+# --- Groq provider - a DIFFERENT service from Grok/xAI above, despite the
+# similar name; shares _openai_compatible_chat_completion the same way ---
+
+
+def test_groq_chat_completion_raises_a_clear_error_when_api_key_missing(monkeypatch):
+    monkeypatch.delenv(llm_client.GROQ_API_KEY_ENV_VAR, raising=False)
+
+    with pytest.raises(ConnectionError, match="GROQ_API_KEY") as exc_info:
+        llm_client.chat_completion([], [], model="openai/gpt-oss-120b", provider="groq")
+    assert "provider='groq'" in str(exc_info.value)
+
+
+def test_groq_chat_completion_sends_bearer_auth_to_the_groq_url(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        captured["headers"] = headers
+        captured["json"] = json
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "hi"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.chat_completion([{"role": "user", "content": "hi"}], [], model="openai/gpt-oss-120b", provider="groq")
+
+    assert result == {"role": "assistant", "content": "hi"}
+    assert captured["url"] == llm_client.GROQ_CHAT_URL
+    assert captured["headers"]["Authorization"] == "Bearer gsk_test123"
+    assert "tools" not in captured["json"]
+
+
+def test_groq_chat_completion_retries_on_429_then_succeeds(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    responses = iter([_FakeResponse(429), _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "ok"}}]})])
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: next(responses))
+
+    result = llm_client.chat_completion([], [], model="openai/gpt-oss-120b", provider="groq")
+
+    assert result["content"] == "ok"
+
+
+def test_groq_chat_completion_429_with_insufficient_quota_reports_a_billing_issue(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(429, {"error": {"message": "You exceeded your current quota", "type": "insufficient_quota"}}),
+    )
+
+    with pytest.raises(ConnectionError, match="BILLING issue") as exc_info:
+        llm_client.chat_completion([], [], model="openai/gpt-oss-120b", provider="groq")
+    assert "Groq account" in str(exc_info.value)
+
+
+def test_groq_chat_completion_401_reports_a_bad_api_key(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(401))
+
+    with pytest.raises(ConnectionError, match="rejected the GROQ_API_KEY"):
+        llm_client.chat_completion([], [], model="openai/gpt-oss-120b", provider="groq")
+
+
+def test_groq_chat_completion_404_reports_unknown_model(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    monkeypatch.setattr(llm_client.requests, "post", lambda *a, **k: _FakeResponse(404))
+
+    with pytest.raises(LookupError, match="Groq doesn't recognize model"):
+        llm_client.chat_completion([], [], model="bogus-model", provider="groq")
+
+
+def test_groq_chat_completion_arbitrary_error_surfaces_the_nested_message(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    monkeypatch.setattr(
+        llm_client.requests, "post",
+        lambda *a, **k: _FakeResponse(500, {"error": {"message": "server had an error", "type": "server_error"}}),
+    )
+
+    with pytest.raises(ConnectionError, match="server had an error"):
+        llm_client.chat_completion([], [], model="openai/gpt-oss-120b", provider="groq")
+
+
+def test_generate_text_passes_provider_through_to_groq(monkeypatch):
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+    captured = {}
+
+    def _fake_post(url, json, headers, timeout):
+        captured["url"] = url
+        return _FakeResponse(200, {"choices": [{"message": {"role": "assistant", "content": "generated"}}]})
+
+    monkeypatch.setattr(llm_client.requests, "post", _fake_post)
+
+    result = llm_client.generate_text("write a test", model="openai/gpt-oss-120b", provider="groq")
+
+    assert result == "generated"
+    assert captured["url"] == llm_client.GROQ_CHAT_URL
+
+
+def test_grok_and_groq_are_independent_providers(monkeypatch):
+    """The whole point of keeping these separate: a real Groq key
+    (gsk_... prefix) must not satisfy a Grok/xAI call, or vice versa -
+    confirmed real-world confusion between the two similarly-named
+    services, not a hypothetical edge case."""
+    monkeypatch.delenv(llm_client.GROK_API_KEY_ENV_VAR, raising=False)
+    monkeypatch.setenv(llm_client.GROQ_API_KEY_ENV_VAR, "gsk_test123")
+
+    with pytest.raises(ConnectionError, match="XAI_API_KEY"):
+        llm_client.chat_completion([], [], model="grok-4.6", provider="grok")

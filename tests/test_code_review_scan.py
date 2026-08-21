@@ -2,7 +2,13 @@ import json
 import threading
 import time
 
-from mcp_project import code_review_scan
+from mcp_project import code_review_scan, file_reader
+
+ReviewUnit = code_review_scan.ReviewUnit
+
+
+def _unit(file="a.py", content="x\ny\nz\n", start_line=1, total_lines=None):
+    return ReviewUnit(file=file, start_line=start_line, content=content, total_lines=total_lines)
 
 
 # --- select_files ---
@@ -63,30 +69,91 @@ def test_select_files_respects_max_files_and_records_overflow(tmp_path):
 
 
 def test_build_batches_keeps_small_files_in_one_batch():
-    contents = {"a.py": "x = 1\n", "b.py": "y = 2\n"}
+    units = [_unit(file="a.py", content="x = 1\n"), _unit(file="b.py", content="y = 2\n")]
 
-    batches = code_review_scan.build_batches(["a.py", "b.py"], contents, char_budget=1000)
+    batches = code_review_scan.build_batches(units, char_budget=1000)
 
-    assert batches == [["a.py", "b.py"]]
+    assert batches == [units]
 
 
 def test_build_batches_splits_across_the_char_budget():
-    contents = {"a.py": "x" * 50, "b.py": "y" * 50}
+    units = [_unit(file="a.py", content="x" * 50), _unit(file="b.py", content="y" * 50)]
 
-    batches = code_review_scan.build_batches(["a.py", "b.py"], contents, char_budget=60)
+    batches = code_review_scan.build_batches(units, char_budget=60)
 
-    assert batches == [["a.py"], ["b.py"]]
+    assert batches == [[units[0]], [units[1]]]
+
+
+def test_build_batches_never_combines_two_chunks_of_the_same_file():
+    """A large file's chunks must never share a batch - parse_findings
+    relies on at most one unit per file per batch to unambiguously remap
+    a reported line number back to the right chunk's offset."""
+    units = [
+        _unit(file="big.py", content="a" * 10, start_line=1, total_lines=20),
+        _unit(file="big.py", content="b" * 10, start_line=5, total_lines=20),
+    ]
+
+    batches = code_review_scan.build_batches(units, char_budget=1000)  # plenty of room by char budget alone
+
+    assert batches == [[units[0]], [units[1]]]
+
+
+# --- _build_review_units ---
+
+
+def test_build_review_units_keeps_a_small_file_as_one_whole_unit():
+    contents = {"a.py": "x = 1\ny = 2\n"}
+
+    units = code_review_scan._build_review_units(["a.py"], contents, chunk_char_budget=1000)
+
+    assert len(units) == 1
+    assert units[0].file == "a.py"
+    assert units[0].start_line == 1
+    assert units[0].content == contents["a.py"]
+    assert units[0].total_lines is None
+
+
+def test_build_review_units_splits_a_large_file_by_whole_lines():
+    content = "".join(f"line_{i}\n" for i in range(1, 11))
+    contents = {"big.py": content}
+
+    units = code_review_scan._build_review_units(["big.py"], contents, chunk_char_budget=20)
+
+    assert len(units) > 1
+    assert all(u.file == "big.py" and u.total_lines == 10 for u in units)
+    assert "".join(u.content for u in units) == content  # no line dropped or duplicated
+    assert units[0].start_line == 1
+    assert [u.start_line for u in units] == sorted(u.start_line for u in units)  # strictly increasing
 
 
 # --- build_review_prompt ---
 
 
 def test_build_review_prompt_includes_file_markers_and_json_rules():
-    prompt = code_review_scan.build_review_prompt(["a.py"], {"a.py": "def f():\n    pass\n"})
+    prompt = code_review_scan.build_review_prompt([_unit(content="def f():\n    pass\n")])
 
     assert "--- FILE: a.py ---" in prompt
     assert "def f():" in prompt
     assert "JSON array" in prompt
+
+
+def test_build_review_prompt_requires_a_concrete_reproduction_scenario():
+    """The reviewer prompt's rule 5: a finding without a stated concrete
+    scenario shouldn't be reported at all - confirm the instruction and the
+    required JSON field are both actually in the prompt, not just the
+    surrounding docstring/comments."""
+    prompt = code_review_scan.build_review_prompt([_unit(content="def f():\n    pass\n")])
+
+    assert "reproduction" in prompt
+    assert "concrete" in prompt.lower()
+
+
+def test_build_review_prompt_marks_a_partial_chunk_with_its_line_range():
+    unit = _unit(file="big.py", content="x\ny\n", start_line=401, total_lines=1200)
+
+    prompt = code_review_scan.build_review_prompt([unit])
+
+    assert "--- FILE: big.py (lines 401-402 of 1200) ---" in prompt
 
 
 # --- parse_findings ---
@@ -95,7 +162,9 @@ def test_build_review_prompt_includes_file_markers_and_json_rules():
 def _raw_finding(**overrides):
     finding = {
         "file": "a.py", "line": 2, "severity": "high", "category": "bug",
-        "title": "Inverted condition", "description": "The check is backwards.", "confidence": "likely",
+        "title": "Inverted condition", "description": "The check is backwards.",
+        "reproduction": "Call f() with a negative value - the inverted check lets it through.",
+        "confidence": "likely",
     }
     finding.update(overrides)
     return finding
@@ -104,19 +173,41 @@ def _raw_finding(**overrides):
 def test_parse_findings_happy_path():
     raw = json.dumps([_raw_finding()])
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert error is None
     assert findings == [
         {"file": "a.py", "line": 2, "severity": "high", "category": "bug", "title": "Inverted condition",
-         "description": "The check is backwards.", "confidence": "likely"}
+         "description": "The check is backwards.",
+         "reproduction": "Call f() with a negative value - the inverted check lets it through.",
+         "confidence": "likely"}
     ]
+
+
+def test_parse_findings_drops_findings_missing_a_reproduction_field():
+    finding = _raw_finding()
+    del finding["reproduction"]
+    raw = json.dumps([finding])
+
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
+
+    assert error is None
+    assert findings == []
+
+
+def test_parse_findings_drops_findings_with_a_blank_reproduction():
+    raw = json.dumps([_raw_finding(reproduction="   ")])
+
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
+
+    assert error is None
+    assert findings == []
 
 
 def test_parse_findings_strips_markdown_fences():
     raw = f"```json\n{json.dumps([_raw_finding()])}\n```"
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert error is None
     assert len(findings) == 1
@@ -125,7 +216,7 @@ def test_parse_findings_strips_markdown_fences():
 def test_parse_findings_extracts_array_from_surrounding_prose():
     raw = f"Here are the findings:\n{json.dumps([_raw_finding()])}\nLet me know if you want more."
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert error is None
     assert len(findings) == 1
@@ -134,7 +225,7 @@ def test_parse_findings_extracts_array_from_surrounding_prose():
 def test_parse_findings_drops_hallucinated_file():
     raw = json.dumps([_raw_finding(file="not_in_batch.py")])
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert error is None
     assert findings == []
@@ -143,7 +234,7 @@ def test_parse_findings_drops_hallucinated_file():
 def test_parse_findings_drops_out_of_range_line_but_keeps_finding():
     raw = json.dumps([_raw_finding(line=999)])
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert error is None
     assert len(findings) == 1
@@ -154,23 +245,37 @@ def test_parse_findings_drops_out_of_range_line_but_keeps_finding():
 def test_parse_findings_coerces_stringified_line_number():
     raw = json.dumps([_raw_finding(line="2")])
 
-    findings, error = code_review_scan.parse_findings(raw, ["a.py"], {"a.py": "x\ny\nz\n"})
+    findings, error = code_review_scan.parse_findings(raw, [_unit()])
 
     assert findings[0]["line"] == 2
 
 
 def test_parse_findings_empty_array_is_not_an_error():
-    findings, error = code_review_scan.parse_findings("[]", ["a.py"], {"a.py": "x\n"})
+    findings, error = code_review_scan.parse_findings("[]", [_unit(content="x\n")])
 
     assert error is None
     assert findings == []
 
 
 def test_parse_findings_returns_error_on_unparseable_response():
-    findings, error = code_review_scan.parse_findings("I couldn't find any issues, sorry!", ["a.py"], {"a.py": "x\n"})
+    findings, error = code_review_scan.parse_findings("I couldn't find any issues, sorry!", [_unit(content="x\n")])
 
     assert findings == []
     assert error is not None
+
+
+def test_parse_findings_remaps_chunk_local_line_numbers_to_the_real_file_line():
+    """The whole point of the chunk offset: the LLM reports a line number
+    relative to the excerpt it was shown, not the real file - parse_findings
+    must add the chunk's start_line deterministically, not trust the model
+    to have done that arithmetic itself."""
+    unit = _unit(file="big.py", content="a\nb\nc\nd\ne\n", start_line=401, total_lines=1200)
+    raw = json.dumps([_raw_finding(file="big.py", line=3)])  # chunk-local line 3
+
+    findings, error = code_review_scan.parse_findings(raw, [unit])
+
+    assert error is None
+    assert findings[0]["line"] == 403  # 401 + 3 - 1
 
 
 # --- run_bug_scan: real filesystem, only the LLM boundary mocked ---
@@ -193,6 +298,14 @@ def test_run_bug_scan_merges_pattern_and_llm_findings(tmp_path, monkeypatch):
     assert "pattern:hardcoded_secret" in sources
     assert "llm_review" in sources
 
+    pattern_finding = next(f for f in report.findings if f.source == "pattern:hardcoded_secret")
+    llm_finding = next(f for f in report.findings if f.source == "llm_review")
+    # A raw pattern hit isn't a claim about a specific exploit path the way
+    # an LLM finding is, so it gets the fixed explanatory default rather
+    # than being held to rule 5's "state a concrete scenario" bar.
+    assert pattern_finding.reproduction == code_review_scan._PATTERN_FINDING_REPRODUCTION
+    assert llm_finding.reproduction == "Call f() with a negative value - the inverted check lets it through."
+
 
 def test_run_bug_scan_merges_collision_on_same_file_and_line(tmp_path, monkeypatch):
     (tmp_path / "app.py").write_text('ADMIN_PASSWORD = "hunter2-real-value"\n')
@@ -206,6 +319,9 @@ def test_run_bug_scan_merges_collision_on_same_file_and_line(tmp_path, monkeypat
     assert len(report.findings) == 1
     assert report.findings[0].source == "pattern:hardcoded_secret+llm_review"
     assert report.findings[0].title == "Hardcoded credential"
+    # On a collision the LLM's concrete reproduction wins over the pattern
+    # hit's generic default - it's the more specific, more useful claim.
+    assert report.findings[0].reproduction == "Call f() with a negative value - the inverted check lets it through."
 
 
 def test_run_bug_scan_dry_run_never_calls_the_llm(tmp_path, monkeypatch):
@@ -289,7 +405,7 @@ def test_run_bug_scan_dry_run_leaves_provider_used_none(tmp_path):
 
 
 def test_review_one_batch_skips_when_should_cancel_is_true():
-    result = code_review_scan._review_one_batch(1, ["a.py"], {"a.py": "x\n"}, "model", "provider", lambda: True)
+    result = code_review_scan._review_one_batch(1, [_unit(content="x\n")], "model", "provider", lambda: True)
 
     assert result["findings"] == []
     assert result["note"].startswith("skipped")
@@ -298,7 +414,7 @@ def test_review_one_batch_skips_when_should_cancel_is_true():
 def test_review_one_batch_reviews_normally_when_not_cancelled(monkeypatch):
     monkeypatch.setattr(code_review_scan.llm_client, "generate_text", lambda prompt, model=None, provider=None: json.dumps([_raw_finding()]))
 
-    result = code_review_scan._review_one_batch(1, ["a.py"], {"a.py": "x\ny\nz\n"}, "model", "provider", lambda: False)
+    result = code_review_scan._review_one_batch(1, [_unit()], "model", "provider", lambda: False)
 
     assert len(result["findings"]) == 1
     assert result["note"] is None
@@ -370,3 +486,48 @@ def test_run_bug_scan_dry_run_does_not_call_on_partial_result(tmp_path):
     code_review_scan.run_bug_scan(tmp_path, "proj", dry_run=True, on_partial_result=partials.append)
 
     assert partials == []
+
+
+# --- large files: chunked and fully scanned, not skipped ---
+
+
+def test_run_bug_scan_scans_a_file_larger_than_the_old_size_limit(tmp_path, monkeypatch):
+    """Previously any file over 40,000 bytes was skipped entirely, before
+    either the pattern scan or the LLM review ever saw it - now it gets
+    chunked and fully checked instead."""
+    padding_lines = [f"# padding line {i}\n" for i in range(3000)]
+    content = "".join(padding_lines) + 'API_SECRET_KEY = "test_placeholder_key"\n'
+
+    (tmp_path / "big.py").write_text(content)
+    assert len(content.encode("utf-8")) > 40_000  # confirms this really is "large" by the old definition
+
+    calls = []
+
+    def _fake_generate_text(prompt, model=None, provider=None):
+        calls.append(prompt)
+        return "[]"
+
+    monkeypatch.setattr(code_review_scan.llm_client, "generate_text", _fake_generate_text)
+
+    report = code_review_scan.run_bug_scan(tmp_path, "proj")
+
+    assert not any(s["file"] == "big.py" for s in report.files_skipped)
+    assert report.files_scanned == 1
+    assert len(calls) > 1  # the file was split into more than one LLM review call
+    secret_finding = next(f for f in report.findings if f.source.startswith("pattern:"))
+    assert secret_finding.file == "big.py"
+    assert secret_finding.line == len(padding_lines) + 1  # the pattern scan itself never chunks
+
+
+def test_run_bug_scan_notes_a_truncated_file_as_a_limitation_not_a_skip(tmp_path):
+    """A file over file_reader's own MAX_READ_BYTES read cap still gets
+    scanned up to that cap - surfaced as an honest limitation, not a
+    silent truncation and not a bare skip."""
+    huge_content = "x = 1\n" * 40_000
+    (tmp_path / "huge.py").write_text(huge_content)
+    assert len(huge_content.encode("utf-8")) > file_reader.MAX_READ_BYTES
+
+    report = code_review_scan.run_bug_scan(tmp_path, "proj", dry_run=True)
+
+    assert not any(s["file"] == "huge.py" for s in report.files_skipped)
+    assert any("huge.py" in note and "were reviewed" in note for note in report.limitations)

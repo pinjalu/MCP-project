@@ -1,5 +1,6 @@
 import subprocess
 
+from mcp_project.bug_models import BugInvestigationStore
 from mcp_project.bug_service import (
     assess_root_cause,
     build_timeline,
@@ -7,7 +8,9 @@ from mcp_project.bug_service import (
     find_related_code,
     find_related_tests,
     get_recent_code_changes,
+    investigate,
 )
+from mcp_project.test_history import TestRunStore
 
 
 def _run_git(args, cwd):
@@ -228,3 +231,35 @@ def test_assess_root_cause_notes_contradicting_evidence_when_related_test_passes
 
     assert result.status == "unknown"
     assert any("passed" in c for c in result.contradicting_evidence)
+
+
+# --- investigate() self-flagging a symptom-free (likely misrouted) description ---
+
+
+def test_investigate_flags_symptom_free_descriptions_and_points_at_the_scan_task(tmp_path):
+    report = investigate(
+        tmp_path, "proj-1", BugInvestigationStore(), TestRunStore(),
+        "check my project for bugs",
+    )
+
+    assert any("start_bug_scan_task" in limitation for limitation in report.limitations)
+
+
+def test_investigate_does_not_flag_when_an_error_message_is_given(tmp_path):
+    report = investigate(
+        tmp_path, "proj-1", BugInvestigationStore(), TestRunStore(),
+        "check my project for bugs", error_message="TypeError: cannot read property of undefined",
+    )
+
+    assert not any("start_bug_scan_task" in limitation for limitation in report.limitations)
+
+
+def test_investigate_does_not_flag_when_a_strong_code_match_is_found(tmp_path):
+    (tmp_path / "checkout.py").write_text("class Checkout:\n    pass\n")
+
+    report = investigate(
+        tmp_path, "proj-1", BugInvestigationStore(), TestRunStore(),
+        "the checkout module looks off, can you check my project?",
+    )
+
+    assert not any("start_bug_scan_task" in limitation for limitation in report.limitations)

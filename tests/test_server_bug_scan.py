@@ -127,6 +127,48 @@ def test_start_bug_scan_task_tool_accepts_a_provider_override(tmp_path, monkeypa
     assert final["result"]["provider_used"] == "openai"
 
 
+def test_start_bug_scan_task_tool_accepts_a_grok_provider_override(tmp_path, monkeypatch):
+    from mcp_project import code_review_scan
+
+    (tmp_path / "app.py").write_text("def handler():\n    pass\n")
+    captured = {}
+    monkeypatch.setattr(
+        code_review_scan.llm_client, "generate_text",
+        lambda prompt, model=None, provider=None: captured.update(model=model, provider=provider) or "[]",
+    )
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    start_payload = _payload(_call(mcp, "start_bug_scan_task", {"project_id": project_id, "model": "grok-4.6", "provider": "grok"}))
+    final = _wait_for_bug_scan_task(mcp, start_payload["task_id"])
+
+    assert final["status"] == "completed"
+    assert captured == {"model": "grok-4.6", "provider": "grok"}
+    assert final["result"]["provider_used"] == "grok"
+
+
+def test_start_bug_scan_task_tool_accepts_a_groq_provider_override(tmp_path, monkeypatch):
+    from mcp_project import code_review_scan
+
+    (tmp_path / "app.py").write_text("def handler():\n    pass\n")
+    captured = {}
+    monkeypatch.setattr(
+        code_review_scan.llm_client, "generate_text",
+        lambda prompt, model=None, provider=None: captured.update(model=model, provider=provider) or "[]",
+    )
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    start_payload = _payload(
+        _call(mcp, "start_bug_scan_task", {"project_id": project_id, "model": "openai/gpt-oss-120b", "provider": "groq"})
+    )
+    final = _wait_for_bug_scan_task(mcp, start_payload["task_id"])
+
+    assert final["status"] == "completed"
+    assert captured == {"model": "openai/gpt-oss-120b", "provider": "groq"}
+    assert final["result"]["provider_used"] == "groq"
+
+
 def test_get_bug_scan_task_status_tool_rejects_unknown_task_id():
     mcp = _new_server()
     with pytest.raises(ToolError):

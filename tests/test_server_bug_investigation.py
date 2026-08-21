@@ -61,6 +61,20 @@ def test_start_bug_investigation_tool_rejects_unknown_project_id():
         _call(mcp, "start_bug_investigation", {"project_id": "ghost", "bug_description": "checkout is broken"})
 
 
+def test_start_bug_investigation_tool_flags_symptom_free_descriptions(tmp_path):
+    """No error message, no endpoint, and no strong code match for a
+    generic 'check my project for bugs' ask - the report should say so and
+    point at start_bug_scan_task instead of silently looking complete."""
+    mcp = _new_server()
+    project_id = _register(mcp, tmp_path)
+
+    payload = _payload(
+        _call(mcp, "start_bug_investigation", {"project_id": project_id, "bug_description": "check my project for bugs"})
+    )
+
+    assert any("start_bug_scan_task" in limitation for limitation in payload["limitations"])
+
+
 def test_bug_investigation_stage_getters_return_matching_data(tmp_path):
     (tmp_path / "checkout.py").write_text("class Checkout:\n    pass\n")
     (tmp_path / "test_checkout.py").write_text("def test_checkout():\n    assert True\n")

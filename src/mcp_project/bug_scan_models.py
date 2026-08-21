@@ -19,6 +19,14 @@ class CodeFinding(BaseModel):
     category: str  # "bug" | "security" | "reliability"
     title: str
     description: str
+    # The smallest concrete scenario (input, call sequence, or config value)
+    # that exposes the gap between what the code does and what it should do.
+    # Required for every LLM-sourced finding (code_review_scan.parse_findings
+    # drops a finding that can't state one, per the reviewer prompt's own
+    # rule) - a deterministic pattern:<id> finding gets a fixed explanatory
+    # default instead, since a regex hit isn't a claim about a specific
+    # exploit path the way an LLM finding is.
+    reproduction: str = ""
     confidence: str = "possible"  # "possible" | "likely" - never "confirmed", this is a heuristic scan
     source: str  # "pattern:<pattern_id>" | "llm_review" | both joined with "+"
 

@@ -90,7 +90,7 @@ def investigate(
     investigation.root_cause = root_cause
     investigation.status = "root_cause_assessed"
 
-    limitations = _build_limitations(root, related_code, related_tests, logs)
+    limitations = _build_limitations(root, related_code, related_tests, logs, root_cause, error_message, endpoint)
 
     investigation.status = "completed"
     store.save(investigation)
@@ -417,7 +417,15 @@ def _run_related_tests(root: Path, project_id: str, test_run_store: TestRunStore
     return results
 
 
-def _build_limitations(root: Path, related_code: list[dict], related_tests: list[dict], logs: list[dict]) -> list[str]:
+def _build_limitations(
+    root: Path,
+    related_code: list[dict],
+    related_tests: list[dict],
+    logs: list[dict],
+    root_cause: RootCauseAssessment,
+    error_message: str | None,
+    endpoint: str | None,
+) -> list[str]:
     limitations = [
         "Bug context was extracted with keyword heuristics, not natural-language "
         "understanding - identified components/endpoints are leads to check, not confirmed facts."
@@ -430,6 +438,14 @@ def _build_limitations(root: Path, related_code: list[dict], related_tests: list
         limitations.append(f"{len(related_tests)} related tests were found; only the first {MAX_TESTS_TO_RUN} were executed.")
     if not related_code:
         limitations.append("No related source code was found from the extracted keywords.")
+
+    has_strong_lead = any(item["relevance"] in ("high", "medium") for item in related_code)
+    if not error_message and not endpoint and not has_strong_lead and root_cause.status == "unknown":
+        limitations.append(
+            "No specific symptom (error message, endpoint, or a strong code match) was found "
+            "in this description. If you want a general check of the whole project for bugs or "
+            "vulnerabilities rather than investigating one incident, use start_bug_scan_task instead."
+        )
     return limitations
 
 

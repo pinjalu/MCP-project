@@ -15,12 +15,50 @@ def test_mcp_server_env_forwards_the_openai_key_when_set(monkeypatch):
     cause of "OPENAI_API_KEY is not set" errors from MCP-tool-routed calls
     even with the key correctly set and visible in the same terminal."""
     monkeypatch.setenv("OPENAI_API_KEY", "sk-test-123")
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
     assert chat_bridge.mcp_server_env() == {"OPENAI_API_KEY": "sk-test-123"}
 
 
-def test_mcp_server_env_is_empty_when_key_not_set(monkeypatch):
+def test_mcp_server_env_forwards_the_grok_key_when_set(monkeypatch):
+    """Same gap, same fix, for Grok: XAI_API_KEY being set in the parent
+    shell previously had no effect on the spawned subprocess either -
+    mcp_server_env() only forwarded OPENAI_API_KEY until Grok support was
+    added here too."""
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-456")
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+
+    assert chat_bridge.mcp_server_env() == {"XAI_API_KEY": "xai-test-456"}
+
+
+def test_mcp_server_env_forwards_the_groq_key_when_set(monkeypatch):
+    """Same gap, same fix, a third time, for Groq (a different service from
+    Grok/xAI despite the similar name) - GROQ_API_KEY being set in the
+    parent shell previously had no effect on the spawned subprocess either,
+    until Groq support was added here too."""
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test789")
+
+    assert chat_bridge.mcp_server_env() == {"GROQ_API_KEY": "gsk_test789"}
+
+
+def test_mcp_server_env_forwards_all_keys_when_all_are_set(monkeypatch):
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test-123")
+    monkeypatch.setenv("XAI_API_KEY", "xai-test-456")
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_test789")
+
+    assert chat_bridge.mcp_server_env() == {
+        "OPENAI_API_KEY": "sk-test-123", "XAI_API_KEY": "xai-test-456", "GROQ_API_KEY": "gsk_test789",
+    }
+
+
+def test_mcp_server_env_is_empty_when_no_keys_are_set(monkeypatch):
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("XAI_API_KEY", raising=False)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
 
     assert chat_bridge.mcp_server_env() == {}
 
@@ -373,16 +411,36 @@ def test_run_chat_turn_logs_when_it_stops_after_too_many_hops(monkeypatch, caplo
     assert f"hops_used={chat_bridge.MAX_TOOL_HOPS}/{chat_bridge.MAX_TOOL_HOPS}" in caplog.text
 
 
-def test_run_chat_turn_passes_the_full_tool_list_through_unfiltered(monkeypatch):
-    """No tool-filtering happens here (removed - it was scaffolding built
-    specifically for qwen2.5:3b's unreliability; the cloud model driving
-    this loop now doesn't need it): whatever tool list the caller passes in
-    is exactly what ask_ollama receives, every hop."""
-    all_tools = [
-        {"type": "function", "function": {"name": "register_project"}},
-        {"type": "function", "function": {"name": "github_write_file"}},
-        {"type": "function", "function": {"name": "run_test_suite"}},
+# --- per-turn tool filtering (_select_tools_for_turn, wired into run_chat_turn) ---
+#
+# Every turn used to send ALL 77 of this project's MCP tools' full schemas
+# to the model regardless of what was asked - measured at ~12,101 tokens,
+# enough alone to exceed free-tier providers' tokens-per-minute caps
+# before the user's own message is even counted. These tests replace
+# test_run_chat_turn_passes_the_full_tool_list_through_unfiltered, which
+# asserted the exact opposite of the new, intended behavior.
+
+
+def _sample_tools():
+    """A small set spanning several categories - enough to prove selection/
+    exclusion without needing all 77 real tool names."""
+    names = [
+        "register_project", "list_projects",  # core - always included
+        "start_bug_scan_task", "get_bug_scan_task_status",  # bug
+        "investigate",  # unified_investigation
+        "run_test_suite", "start_qa_task",  # testing_qa
+        "list_experiments",  # ml_investigation
+        "send_slack_message",  # slack
+        "github_write_file",  # github
     ]
+    return [{"type": "function", "function": {"name": n}} for n in names]
+
+
+def _tool_names(tools):
+    return {t["function"]["name"] for t in tools}
+
+
+def test_run_chat_turn_filters_to_the_bug_category_for_a_bug_message(monkeypatch):
     captured_tools = []
 
     async def _fake_ask_ollama(messages, tools, model=None, provider=None):
@@ -391,9 +449,108 @@ def test_run_chat_turn_passes_the_full_tool_list_through_unfiltered(monkeypatch)
 
     monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
 
-    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, all_tools, [], "register this project"))
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), [], "check my project for bugs"))
 
-    assert captured_tools[0] == all_tools
+    names = _tool_names(captured_tools[0])
+    assert {"register_project", "list_projects", "start_bug_scan_task", "get_bug_scan_task_status", "investigate"} <= names
+    assert "send_slack_message" not in names
+    assert "github_write_file" not in names
+    assert "list_experiments" not in names
+
+
+def test_run_chat_turn_filters_to_the_testing_category_for_a_test_message(monkeypatch):
+    captured_tools = []
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured_tools.append(tools)
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), [], "run the test suite"))
+
+    names = _tool_names(captured_tools[0])
+    assert {"register_project", "run_test_suite", "start_qa_task"} <= names
+    assert "start_bug_scan_task" not in names
+    assert "send_slack_message" not in names
+    assert "github_write_file" not in names
+
+
+def test_run_chat_turn_falls_back_to_bug_and_unified_for_a_generic_message(monkeypatch):
+    """No category's keywords match at all ("hello there") - falls back to
+    bug + unified_investigation (this project's own most common use case),
+    not the full tool list."""
+    captured_tools = []
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured_tools.append(tools)
+        return {"role": "assistant", "content": "hi"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), [], "hello there"))
+
+    names = _tool_names(captured_tools[0])
+    assert {"register_project", "list_projects", "start_bug_scan_task", "investigate"} <= names
+    assert "run_test_suite" not in names
+    assert "send_slack_message" not in names
+
+
+def test_run_chat_turn_includes_ml_investigation_tools_for_an_ml_message(monkeypatch):
+    captured_tools = []
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured_tools.append(tools)
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(
+        chat_bridge.run_chat_turn(None, _sample_tools(), [], "compare my last two mlflow experiment runs")
+    )
+
+    names = _tool_names(captured_tools[0])
+    assert "list_experiments" in names
+    assert "investigate" in names  # unified_investigation rides along with ml_investigation
+    assert "send_slack_message" not in names
+
+
+def test_run_chat_turn_keeps_a_category_available_across_turns_for_follow_up_polling(monkeypatch):
+    """The critical correctness case this design exists to handle: turn 1
+    triggers the bug category and returns a task_id; turn 2's message alone
+    ("what's the status?") shares no keywords with "bug" at all - but
+    matching is sticky against the WHOLE conversation, so
+    get_bug_scan_task_status must still be reachable to poll it. Matching
+    only the current message would silently break this."""
+    captured_tools = []
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured_tools.append(tools)
+        return {"role": "assistant", "content": "ok"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    messages = []
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), messages, "check my project for bugs"))
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), messages, "what's the status?"))
+
+    assert "get_bug_scan_task_status" in _tool_names(captured_tools[1])
+
+
+def test_run_chat_turn_always_includes_core_tools_regardless_of_category(monkeypatch):
+    captured_tools = []
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured_tools.append(tools)
+        return {"role": "assistant", "content": "done"}
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, _sample_tools(), [], "send a message on slack"))
+
+    names = _tool_names(captured_tools[0])
+    assert {"register_project", "list_projects"} <= names
+    assert "send_slack_message" in names
 
 
 # --- provider option (Ollama vs OpenAI) ---
@@ -440,6 +597,72 @@ def test_run_chat_turn_defaults_to_the_configured_chat_provider_when_omitted(mon
     chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "hi"))
 
     assert captured["provider"] == llm_client.CHAT_PROVIDER
+
+
+# --- large tool results: capped for the model's own context, not for the UI ---
+
+
+def test_run_chat_turn_truncates_a_large_tool_result_before_feeding_it_back_to_the_model(monkeypatch):
+    huge_result = "x" * (chat_bridge.MAX_TOOL_RESULT_CHARS_FOR_MODEL + 500)
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "get_bug_scan_task_status", "arguments": {"task_id": "x"}}}],
+            }
+        return {"role": "assistant", "content": "Done."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return huge_result
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    msgs = []
+    chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], msgs, "check status"))
+
+    tool_message = next(m for m in msgs if m["role"] == "tool")
+    assert len(tool_message["content"]) < len(huge_result)
+    assert "truncated" in tool_message["content"]
+
+
+def test_run_chat_turn_keeps_the_full_tool_result_in_tool_events_and_progress(monkeypatch):
+    """Truncation only applies to what the MODEL sees on the next hop -
+    the UI (tool_events, progress callback) always gets the real, complete
+    result regardless of size."""
+    huge_result = "x" * (chat_bridge.MAX_TOOL_RESULT_CHARS_FOR_MODEL + 500)
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "get_bug_scan_task_status", "arguments": {"task_id": "x"}}}],
+            }
+        return {"role": "assistant", "content": "Done."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return huge_result
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+    events = []
+
+    reply, tool_events = chat_bridge.asyncio.run(
+        chat_bridge.run_chat_turn(None, [], [], "check status", progress=events.append)
+    )
+
+    assert tool_events[0]["result"] == huge_result
+    tool_call_event = next(e for e in events if e["type"] == "tool_call")
+    assert tool_call_event["result"] == huge_result
+
+
+def test_run_chat_turn_does_not_truncate_a_small_tool_result():
+    assert chat_bridge._truncate_tool_result_for_model("short result") == "short result"
 
 
 # --- tool_call_id (required by OpenAI's API, harmless extra field for Ollama) ---

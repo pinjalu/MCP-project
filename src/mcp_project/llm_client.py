@@ -25,20 +25,46 @@ import requests
 
 OLLAMA_URL = "http://localhost:11434/api/chat"
 
-# A second provider, alongside Ollama - OpenAI's Chat Completions API uses
-# the same tool-calling JSON shape Ollama does (mcp_tools_to_ollama_format's
+# Additional providers, alongside Ollama - OpenAI's Chat Completions API
+# uses the same tool-calling JSON shape Ollama does (mcp_tools_to_ollama_format's
 # output needs no translation), so chat_completion()/generate_text() below
-# just dispatch on `provider` rather than needing two parallel call sites
-# everywhere. Picked over the `openai` SDK to avoid a new dependency for a
-# single POST - the same "raw requests over an SDK" choice this project
-# already made for Ollama itself.
+# just dispatch on `provider` rather than needing a parallel call site per
+# provider. Picked over provider-specific SDKs to avoid a new dependency
+# for what's just a POST - the same "raw requests over an SDK" choice this
+# project already made for Ollama itself.
+#
+# Grok (xAI) is a THIRD provider added the same way, not a new code path:
+# xAI documents its API as OpenAI-Chat-Completions-compatible (identical
+# request shape, Bearer auth, {"error": {"message","type"}} error body), so
+# it shares _openai_compatible_chat_completion below with OpenAI itself
+# rather than duplicating the retry/error-handling logic.
+#
+# Groq is a FOURTH provider, added the same way again - and deliberately
+# named PROVIDER_GROQ, distinct from PROVIDER_GROK above, because "Grok"
+# (xAI's model) and "Groq" (this one - a separate company hosting OTHER
+# vendors' open-weight models, e.g. openai/gpt-oss-120b, at very high
+# tokens/sec on their own LPU hardware) are two unrelated services with
+# confusingly similar names - confirmed a real source of confusion (an
+# XAI_API_KEY got set to a real Groq key, gsk_... prefix, by mistake).
+# Groq's API is also OpenAI-Chat-Completions-compatible, so it reuses the
+# same shared core as OpenAI/Grok rather than a new implementation.
 PROVIDER_OLLAMA = "ollama"
 PROVIDER_OPENAI = "openai"
-_VALID_PROVIDERS = {PROVIDER_OLLAMA, PROVIDER_OPENAI}
+PROVIDER_GROK = "grok"
+PROVIDER_GROQ = "groq"
+_VALID_PROVIDERS = {PROVIDER_OLLAMA, PROVIDER_OPENAI, PROVIDER_GROK, PROVIDER_GROQ}
 
 OPENAI_CHAT_URL = "https://api.openai.com/v1/chat/completions"
 OPENAI_API_KEY_ENV_VAR = "OPENAI_API_KEY"
 OPENAI_DEFAULT_MODEL = "gpt-4o-mini"
+
+GROK_CHAT_URL = "https://api.x.ai/v1/chat/completions"
+GROK_API_KEY_ENV_VAR = "XAI_API_KEY"
+GROK_DEFAULT_MODEL = "grok-4.6"
+
+GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_API_KEY_ENV_VAR = "GROQ_API_KEY"
+GROQ_DEFAULT_MODEL = "openai/gpt-oss-120b"
 
 # DEFAULT_MODEL: one-shot CONTENT generation, no tool-calling involved
 # (llm_client.generate_text, used by test_project's test synthesis).
@@ -88,6 +114,10 @@ def chat_completion(messages: list[dict], tools: list[dict], model: str = DEFAUL
     one-shot generation) never need to know which one actually answered."""
     if provider == PROVIDER_OPENAI:
         return _openai_chat_completion(messages, tools, model)
+    if provider == PROVIDER_GROK:
+        return _grok_chat_completion(messages, tools, model)
+    if provider == PROVIDER_GROQ:
+        return _groq_chat_completion(messages, tools, model)
     if provider != PROVIDER_OLLAMA:
         raise ValueError(f"Unknown provider '{provider}' - must be one of {sorted(_VALID_PROVIDERS)}")
     return _ollama_chat_completion(messages, tools, model)
@@ -201,11 +231,49 @@ def _rate_limit_message(model: str, response: "requests.Response | None" = None,
 
 
 def _openai_chat_completion(messages: list[dict], tools: list[dict], model: str) -> dict:
-    api_key = os.environ.get(OPENAI_API_KEY_ENV_VAR)
+    return _openai_compatible_chat_completion(
+        messages, tools, model,
+        provider=PROVIDER_OPENAI, url=OPENAI_CHAT_URL, api_key_env_var=OPENAI_API_KEY_ENV_VAR,
+        display_name="OpenAI", signup_url="https://platform.openai.com/api-keys",
+        billing_url="https://platform.openai.com/account/billing",
+        limits_url="https://platform.openai.com/account/limits",
+    )
+
+
+def _grok_chat_completion(messages: list[dict], tools: list[dict], model: str) -> dict:
+    return _openai_compatible_chat_completion(
+        messages, tools, model,
+        provider=PROVIDER_GROK, url=GROK_CHAT_URL, api_key_env_var=GROK_API_KEY_ENV_VAR,
+        display_name="Grok", signup_url="https://console.x.ai",
+        billing_url="https://console.x.ai", limits_url="https://console.x.ai",
+    )
+
+
+def _groq_chat_completion(messages: list[dict], tools: list[dict], model: str) -> dict:
+    return _openai_compatible_chat_completion(
+        messages, tools, model,
+        provider=PROVIDER_GROQ, url=GROQ_CHAT_URL, api_key_env_var=GROQ_API_KEY_ENV_VAR,
+        display_name="Groq", signup_url="https://console.groq.com/keys",
+        billing_url="https://console.groq.com/settings/billing", limits_url="https://console.groq.com/settings/limits",
+    )
+
+
+def _openai_compatible_chat_completion(
+    messages: list[dict], tools: list[dict], model: str, *,
+    provider: str, url: str, api_key_env_var: str, display_name: str, signup_url: str, billing_url: str, limits_url: str,
+) -> dict:
+    """Shared retry/error-handling core for any provider whose API is
+    OpenAI-Chat-Completions-compatible (OpenAI, Grok/xAI, Groq - all three
+    documented as using the identical {"model","messages","tools"} request
+    shape, Bearer auth, and {"error": {"message","type"}} error body). A
+    future additional provider only needs its own url/key/model constants
+    and a thin wrapper like _openai_chat_completion/_grok_chat_completion/
+    _groq_chat_completion above, not a new retry implementation."""
+    api_key = os.environ.get(api_key_env_var)
     if not api_key:
         raise ConnectionError(
-            f"The {OPENAI_API_KEY_ENV_VAR} environment variable is not set. Get an API key from "
-            f"https://platform.openai.com/api-keys and set {OPENAI_API_KEY_ENV_VAR} before using provider='openai'."
+            f"The {api_key_env_var} environment variable is not set. Get an API key from "
+            f"{signup_url} and set {api_key_env_var} before using provider='{provider}'."
         )
     headers = {"Authorization": f"Bearer {api_key}"}
     payload = {"model": model, "messages": messages}
@@ -214,33 +282,36 @@ def _openai_chat_completion(messages: list[dict], tools: list[dict], model: str)
 
     for attempt in range(MAX_429_RETRIES + 1):
         try:
-            response = requests.post(OPENAI_CHAT_URL, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
+            response = requests.post(url, json=payload, headers=headers, timeout=REQUEST_TIMEOUT_SECONDS)
         except requests.exceptions.ConnectionError as e:
-            raise ConnectionError(f"Could not reach OpenAI's API at {OPENAI_CHAT_URL}. {e}") from e
+            raise ConnectionError(f"Could not reach {display_name}'s API at {url}. {e}") from e
         except requests.exceptions.Timeout as e:
-            raise ConnectionError(f"OpenAI didn't respond within {REQUEST_TIMEOUT_SECONDS}s for model '{model}'.") from e
+            raise ConnectionError(f"{display_name} didn't respond within {REQUEST_TIMEOUT_SECONDS}s for model '{model}'.") from e
 
         if response.status_code == 429:
             if attempt < MAX_429_RETRIES and not _is_insufficient_quota(response):
                 time.sleep(_retry_delay_seconds(response, attempt))
                 continue
-            raise ConnectionError(_openai_429_message(model, response, attempts_made=attempt))
+            raise ConnectionError(
+                _openai_compatible_429_message(display_name, model, response, attempts_made=attempt, billing_url=billing_url, limits_url=limits_url)
+            )
         if response.status_code == 401:
             raise ConnectionError(
-                f"OpenAI rejected the {OPENAI_API_KEY_ENV_VAR} (HTTP 401) - check that it's valid and not expired."
+                f"{display_name} rejected the {api_key_env_var} (HTTP 401) - check that it's valid and not expired."
             )
         if response.status_code == 404:
-            raise LookupError(f"OpenAI doesn't recognize model '{model}'.")
+            raise LookupError(f"{display_name} doesn't recognize model '{model}'.")
         if response.status_code >= 400:
-            raise ConnectionError(_openai_http_error_message(model, response))
+            raise ConnectionError(_openai_compatible_http_error_message(display_name, model, response))
         return response.json()["choices"][0]["message"]
 
 
-def _openai_error_body(response: "requests.Response") -> dict:
-    """OpenAI's error body is {"error": {"message": ..., "type": ...}} -
-    shaped differently from Ollama's flat {"error": "..."}. Returns {} if
-    the body isn't that expected JSON shape, so callers never have to
-    special-case a malformed/empty response."""
+def _openai_compatible_error_body(response: "requests.Response") -> dict:
+    """The shared error shape across OpenAI-compatible providers:
+    {"error": {"message": ..., "type": ...}} - different from Ollama's flat
+    {"error": "..."}. Returns {} if the body isn't that expected JSON
+    shape, so callers never have to special-case a malformed/empty
+    response."""
     try:
         error = response.json().get("error")
         return error if isinstance(error, dict) else {}
@@ -248,13 +319,13 @@ def _openai_error_body(response: "requests.Response") -> dict:
         return {}
 
 
-def _openai_http_error_message(model: str, response: "requests.Response") -> str:
+def _openai_compatible_http_error_message(display_name: str, model: str, response: "requests.Response") -> str:
     """Mirrors _http_error_message's "surface the real detail, fall back to
     raw text" pattern rather than reusing it directly, since the body shape
-    differs."""
-    detail = _openai_error_body(response).get("message")
+    differs from Ollama's."""
+    detail = _openai_compatible_error_body(response).get("message")
     detail = detail or response.text[:300] or "(no error detail in the response)"
-    return f"OpenAI returned HTTP {response.status_code} for model '{model}': {detail}"
+    return f"{display_name} returned HTTP {response.status_code} for model '{model}': {detail}"
 
 
 def _is_insufficient_quota(response: "requests.Response") -> bool:
@@ -262,34 +333,37 @@ def _is_insufficient_quota(response: "requests.Response") -> bool:
     429 that retrying can NEVER fix, unlike a genuine too-many-requests
     limit - checked so the retry loop can skip straight to raising instead
     of wasting MAX_429_RETRIES attempts (and their backoff delays) on
-    something no amount of waiting resolves."""
-    error = _openai_error_body(response)
+    something no amount of waiting resolves. Confirmed against OpenAI's own
+    documented error shape; Grok's is the same family of API so reuses the
+    identical check rather than a provider-specific one."""
+    error = _openai_compatible_error_body(response)
     error_type = error.get("type") or error.get("code") or ""
     return "quota" in error_type or "insufficient_quota" in (error.get("message") or "")
 
 
-def _openai_429_message(model: str, response: "requests.Response", attempts_made: int) -> str:
-    """A 429 from OpenAI means two VERY different things depending on
-    error.type/error.code, confirmed via OpenAI's own documented error
-    shapes - conflating them wastes a user's time chasing the wrong fix:
+def _openai_compatible_429_message(
+    display_name: str, model: str, response: "requests.Response", attempts_made: int, billing_url: str, limits_url: str
+) -> str:
+    """A 429 means two VERY different things depending on error.type/
+    error.code, confirmed via OpenAI's own documented error shapes -
+    conflating them wastes a user's time chasing the wrong fix:
     - insufficient_quota: no credits/payment method on the account - no
       amount of waiting or retrying fixes this, it needs billing set up.
       Raised immediately, without wasting retries (see _is_insufficient_quota).
     - anything else (e.g. "requests"/"tokens" rate limit types): a genuine
       too-many-requests-per-minute limit - waiting/retrying or a higher
       usage tier fixes this."""
-    error = _openai_error_body(response)
+    error = _openai_compatible_error_body(response)
     retry_note = f"after {attempts_made} retr{'y' if attempts_made == 1 else 'ies'}" if attempts_made else "on the first attempt"
-    base = f"OpenAI is rate-limiting requests (HTTP 429) for model '{model}', {retry_note}"
+    base = f"{display_name} is rate-limiting requests (HTTP 429) for model '{model}', {retry_note}"
     if error.get("message"):
         base += f": {error['message']}"
     if _is_insufficient_quota(response):
         return (
-            f"{base}\nThis looks like a BILLING issue, not a rate limit - your OpenAI account has no "
-            "credits/payment method attached. Add one at https://platform.openai.com/account/billing - "
-            "waiting and retrying will not fix this."
+            f"{base}\nThis looks like a BILLING issue, not a rate limit - your {display_name} account has no "
+            f"credits/payment method attached. Add one at {billing_url} - waiting and retrying will not fix this."
         )
-    return f"{base}\nWait a bit and try again, or check your usage tier/limits at https://platform.openai.com/account/limits."
+    return f"{base}\nWait a bit and try again, or check your usage tier/limits at {limits_url}."
 
 
 def generate_text(prompt: str, model: str = DEFAULT_MODEL, provider: str = PROVIDER_OLLAMA) -> str:

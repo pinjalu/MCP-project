@@ -187,8 +187,8 @@ def test_get_chat_status_endpoint_raises_404_for_unknown_task_id():
     assert exc_info.value.status_code == 404
 
 
-async def _run_chat_to_completion(message="hi", max_polls=200):
-    start_result = await web_app.start_chat(web_app.ChatStartRequest(message=message))
+async def _run_chat_to_completion(message="hi", max_polls=200, model=None, provider=None):
+    start_result = await web_app.start_chat(web_app.ChatStartRequest(message=message, model=model, provider=provider))
     task_id = start_result["task_id"]
     for _ in range(max_polls):
         status = await web_app.get_chat_status(task_id)
@@ -211,6 +211,47 @@ def test_start_chat_then_poll_reaches_completed_with_reply(monkeypatch):
 
     assert final["status"] == "completed"
     assert final["result"] == {"reply": "hello there", "tool_calls": []}
+
+
+def test_start_chat_endpoint_passes_model_and_provider_overrides_through(monkeypatch):
+    """The header's Model picker (persisted in localStorage) resends its
+    choice on every message - overrides the server's own DEFAULT_MODEL/
+    DEFAULT_PROVIDER for just that turn, so switching providers (e.g. away
+    from a rate-limited one) never needs a server restart."""
+    captured = {}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured["model"] = model
+        captured["provider"] = provider
+        return {"role": "assistant", "content": "hi from grok"}
+
+    monkeypatch.setattr(web_app.chat_bridge, "ask_ollama", _fake_ask_ollama)
+    web_app._state["session"] = _FakeSession(_FakeResult([]))
+    web_app._state["ollama_tools"] = []
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    final = asyncio.run(_run_chat_to_completion(model="grok-2-latest", provider="grok"))
+
+    assert final["status"] == "completed"
+    assert captured == {"model": "grok-2-latest", "provider": "grok"}
+
+
+def test_start_chat_endpoint_omits_overrides_falls_back_to_server_defaults(monkeypatch):
+    captured = {}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        captured["model"] = model
+        captured["provider"] = provider
+        return {"role": "assistant", "content": "hi"}
+
+    monkeypatch.setattr(web_app.chat_bridge, "ask_ollama", _fake_ask_ollama)
+    web_app._state["session"] = _FakeSession(_FakeResult([]))
+    web_app._state["ollama_tools"] = []
+    web_app._state["chat_task_store"] = QATaskStore(id_prefix="chat-task")
+
+    asyncio.run(_run_chat_to_completion())
+
+    assert captured == {"model": web_app.chat_bridge.DEFAULT_MODEL, "provider": web_app.chat_bridge.DEFAULT_PROVIDER}
 
 
 def test_chat_task_steps_grow_across_polls_before_completion(monkeypatch):
