@@ -26,7 +26,14 @@ from pydantic import BaseModel, Field
 
 class InvestigationNode(BaseModel):
     id: str
-    type: str  # "commit" | "file" | "function" | "test" | "run" | "model" | "dataset" | "log_event" | "deployment"
+    # "commit" | "file" | "function" | "test" | "run" | "model" | "dataset" | "log_event" | "deployment"
+    # Phase 4 (project_investigation_orchestrator.py) adds four more, same
+    # free-form-str/documented-vocabulary convention, no structural change:
+    # "finding" | "hypothesis" | "reproduction" | "verification" - one
+    # graph node per stage a UnifiedFinding passed through on its way to a
+    # verdict, so trace_evidence-style traversal works across a whole
+    # project investigation the same way it already does for Step 6.
+    type: str
     label: str
     project_id: str
     metadata: dict = Field(default_factory=dict)
@@ -37,6 +44,7 @@ class InvestigationEdge(BaseModel):
     target: str  # node id
     relationship: str  # "modifies" | "contains" | "tests" | "fails" | "uses_commit" | "uses_dataset" |
     # "uses_feature" | "produces" | "uses_model" | "deployed_as" | "precedes" | "caused_by_candidate" | "related_to"
+    # Phase 4 adds: "located_in" | "tested_by" | "changed_by" | "investigated_by" | "reproduced_by" | "verified_by"
     evidence_ids: list[str] = Field(default_factory=list)
     confidence: str = "possible"
     metadata: dict = Field(default_factory=dict)

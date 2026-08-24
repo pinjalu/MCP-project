@@ -115,15 +115,20 @@ def _no_real_sleeping(monkeypatch):
 
 @pytest.fixture(autouse=True)
 def _reset_chat_logger_handlers():
-    """configure_logging() attaches handlers to a module-level (singleton)
-    logger - without this, handlers from one test's tmp_path would leak
+    """configure_logging() attaches handlers to module-level (singleton)
+    loggers - without this, handlers from one test's tmp_path would leak
     into the next test, and their open file handles could block Windows
     from cleaning up that tmp_path afterward."""
     original_handlers = list(chat_bridge.logger.handlers)
+    original_activity_handlers = list(chat_bridge.activity_logger.handlers)
     yield
     for handler in list(chat_bridge.logger.handlers):
         if handler not in original_handlers:
             chat_bridge.logger.removeHandler(handler)
+            handler.close()
+    for handler in list(chat_bridge.activity_logger.handlers):
+        if handler not in original_activity_handlers:
+            chat_bridge.activity_logger.removeHandler(handler)
             handler.close()
 
 
@@ -239,30 +244,38 @@ def test_retry_delay_ignores_unparseable_retry_after_header():
 
 def test_configure_logging_creates_the_file_and_directory(tmp_path):
     log_path = tmp_path / "sub" / "chat.log"
+    activity_log_path = tmp_path / "sub" / "activity.log"
 
-    result = chat_bridge.configure_logging(log_path)
+    result = chat_bridge.configure_logging(log_path, activity_log_path)
 
     assert result == log_path
     assert log_path.is_file()
+    assert activity_log_path.is_file()
 
 
 def test_configure_logging_is_idempotent(tmp_path):
     log_path = tmp_path / "chat.log"
+    activity_log_path = tmp_path / "activity.log"
 
-    chat_bridge.configure_logging(log_path)
+    chat_bridge.configure_logging(log_path, activity_log_path)
     handlers_after_first_call = len(chat_bridge.logger.handlers)
-    chat_bridge.configure_logging(log_path)
+    activity_handlers_after_first_call = len(chat_bridge.activity_logger.handlers)
+    chat_bridge.configure_logging(log_path, activity_log_path)
 
     assert len(chat_bridge.logger.handlers) == handlers_after_first_call
+    assert len(chat_bridge.activity_logger.handlers) == activity_handlers_after_first_call
 
 
 def test_configure_logging_actually_writes_log_lines(tmp_path):
     log_path = tmp_path / "chat.log"
-    chat_bridge.configure_logging(log_path)
+    activity_log_path = tmp_path / "activity.log"
+    chat_bridge.configure_logging(log_path, activity_log_path)
 
     chat_bridge.logger.info("a distinctive test message")
+    chat_bridge.activity_logger.info("a distinctive activity message")
 
     assert "a distinctive test message" in log_path.read_text(encoding="utf-8")
+    assert "a distinctive activity message" in activity_log_path.read_text(encoding="utf-8")
 
 
 def test_log_field_truncates_long_values():
@@ -312,6 +325,34 @@ def test_run_chat_turn_logs_turn_start_hops_tool_calls_and_turn_end(monkeypatch,
     assert "TURN END" in caplog.text
     assert "tools_called=1" in caplog.text
     assert "tool_sequence=['register_project']" in caplog.text
+
+
+def test_run_chat_turn_writes_a_plain_english_summary_to_the_activity_log(monkeypatch, caplog):
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "register_project", "arguments": {"path": "/x"}}}],
+            }
+        return {"role": "assistant", "content": "Registered."}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return '{"project_id": "x"}'
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    with caplog.at_level(logging.INFO, logger="mcp_project.chat_bridge.activity"):
+        chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "register /x"))
+
+    assert 'You asked: "register /x"' in caplog.text
+    assert 'used tool "register_project" (took' in caplog.text
+    assert "succeeded" in caplog.text
+    assert '{"project_id": "x"}' in caplog.text
+    assert "Replied after using 1 tool(s) across 2 request(s) to the model" in caplog.text
 
 
 # --- progress: structured events for live UI updates (web/app.py's background chat task) ---
@@ -390,6 +431,171 @@ def test_run_chat_turn_logs_error_status_for_a_failed_tool_call(monkeypatch, cap
         chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "run the tests"))
 
     assert "TOOL name=run_test status=ERROR" in caplog.text
+
+
+def test_run_chat_turn_stops_early_when_the_same_tool_call_fails_twice_in_a_row(monkeypatch, caplog):
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        return {
+            "role": "assistant",
+            "tool_calls": [{"function": {"name": "register_project", "arguments": {"project_path": "/x"}}}],
+        }
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return "ERROR: Field required: path"
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    with caplog.at_level(logging.INFO, logger="mcp_project.chat_bridge"):
+        reply, tool_events = chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "register my project"))
+
+    assert "register_project" in reply
+    assert "ERROR: Field required: path" in reply
+    assert len(tool_events) == 2
+    assert "TURN STOPPED (repeated identical failing tool call)" in caplog.text
+
+
+def test_run_chat_turn_does_not_stop_early_when_a_failing_call_changes_arguments(monkeypatch):
+    call_count = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        call_count["n"] += 1
+        if call_count["n"] <= 2:
+            return {
+                "role": "assistant",
+                "tool_calls": [
+                    {"function": {"name": "register_project", "arguments": {"path": f"/x{call_count['n']}"}}}
+                ],
+            }
+        return {"role": "assistant", "content": "gave up"}
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return "ERROR: not found"
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    reply, tool_events = chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "register my project"))
+
+    assert reply == "gave up"
+    assert len(tool_events) == 2
+
+
+# --- auto-repoll: status-poll tools ("still running?") shouldn't cost a model request each time ---
+
+
+def test_auto_repoll_status_tool_keeps_polling_directly_until_a_terminal_status(monkeypatch):
+    responses = ['{"status": "running"}', '{"status": "completed", "result": "done"}']
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return responses.pop(0)
+
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    tool_events = []
+    result = chat_bridge.asyncio.run(
+        chat_bridge._auto_repoll_status_tool(
+            None, "get_bug_scan_task_status", {"task_id": "t1"}, '{"status": "running"}', tool_events, lambda e: None
+        )
+    )
+
+    assert result == '{"status": "completed", "result": "done"}'
+    assert len(tool_events) == 2  # both repolls recorded, even with zero model requests spent on them
+    assert responses == []
+
+
+def test_auto_repoll_status_tool_returns_immediately_for_an_already_terminal_result(monkeypatch):
+    async def _fake_call_mcp_tool(session, name, arguments):
+        raise AssertionError("should never call the tool again - the first result was already terminal")
+
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    result = chat_bridge.asyncio.run(
+        chat_bridge._auto_repoll_status_tool(
+            None, "get_bug_scan_task_status", {"task_id": "t1"}, '{"status": "completed"}', [], lambda e: None
+        )
+    )
+
+    assert result == '{"status": "completed"}'
+
+
+def test_auto_repoll_status_tool_stops_on_an_error_mid_poll(monkeypatch):
+    responses = ['{"status": "running"}', "ERROR: task store lost the task"]
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return responses.pop(0)
+
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    result = chat_bridge.asyncio.run(
+        chat_bridge._auto_repoll_status_tool(
+            None, "get_bug_scan_task_status", {"task_id": "t1"}, '{"status": "running"}', [], lambda e: None
+        )
+    )
+
+    assert result == "ERROR: task store lost the task"
+
+
+def test_auto_repoll_status_tool_gives_up_once_the_time_cap_is_reached(monkeypatch):
+    monkeypatch.setattr(chat_bridge, "MAX_AUTO_REPOLL_SECONDS", 3)
+    clock = {"t": -1}
+
+    def _fake_monotonic():
+        clock["t"] += 1
+        return float(clock["t"])
+
+    monkeypatch.setattr(chat_bridge.time, "monotonic", _fake_monotonic)
+
+    calls = []
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        calls.append(1)
+        return '{"status": "running"}'
+
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    result = chat_bridge.asyncio.run(
+        chat_bridge._auto_repoll_status_tool(
+            None, "get_bug_scan_task_status", {"task_id": "t1"}, '{"status": "running"}', [], lambda e: None
+        )
+    )
+
+    assert result == '{"status": "running"}'
+    assert len(calls) == 2  # polled twice within the time cap, then gave up instead of looping forever
+
+
+def test_run_chat_turn_does_not_spend_a_model_request_per_status_poll(monkeypatch):
+    """The actual bug this fixes: a long-running bug scan used to cost one
+    full ask_ollama request PER POLL just to re-decide "still running, check
+    again" - a purely mechanical call - which both wasted real time (100s+
+    per poll against a slow cloud model) and put long scans at risk of
+    exhausting MAX_TOOL_HOPS on legitimate waiting alone. Confirmed against
+    logs/tool_activity.log for a real 30-batch scan that was still only
+    3/30 done after 3 polls."""
+    ask_calls = {"n": 0}
+
+    async def _fake_ask_ollama(messages, tools, model=None, provider=None):
+        ask_calls["n"] += 1
+        if ask_calls["n"] == 1:
+            return {
+                "role": "assistant",
+                "tool_calls": [{"function": {"name": "get_bug_scan_task_status", "arguments": {"task_id": "t1"}}}],
+            }
+        return {"role": "assistant", "content": "Scan finished."}
+
+    poll_results = ['{"status": "running"}', '{"status": "running"}', '{"status": "completed"}']
+
+    async def _fake_call_mcp_tool(session, name, arguments):
+        return poll_results.pop(0)
+
+    monkeypatch.setattr(chat_bridge, "ask_ollama", _fake_ask_ollama)
+    monkeypatch.setattr(chat_bridge, "call_mcp_tool", _fake_call_mcp_tool)
+
+    reply, tool_events = chat_bridge.asyncio.run(chat_bridge.run_chat_turn(None, [], [], "check the scan"))
+
+    assert reply == "Scan finished."
+    assert ask_calls["n"] == 2  # 1 to trigger the poll, 1 to react to the final result - NOT one per poll
+    assert len(tool_events) == 3  # all three polls still recorded despite costing only 2 model requests total
 
 
 def test_run_chat_turn_logs_when_it_stops_after_too_many_hops(monkeypatch, caplog):

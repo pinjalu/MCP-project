@@ -8,22 +8,29 @@ from ProjectRegistry.get() and nowhere else - that's what keeps every tool,
 old and new, isolated to exactly the project it was asked about.
 """
 
+import json
 import threading
 import time
 from pathlib import Path
 
 from mcp.server.mcpserver import MCPServer
 
-from . import bug_service, code_review_scan, code_search, file_reader, git_inspector, github_connector, llm_client, messaging_service, ml_service, qa_orchestrator, symbols, test_authoring, test_service
+from . import ai_investigator, bug_service, code_review_scan, code_search, file_reader, fix_verification_engine, git_inspector, github_connector, llm_client, messaging_service, ml_service, project_investigation_orchestrator, qa_orchestrator, reproduction_engine, static_analysis_service, symbols, test_authoring, test_service
+from .ai_investigation_store import AIInvestigationStore
 from .bug_models import BugInvestigationStore
 from .connector_store import ConnectorStore
 from .detectors import build_profile
+from .finding_store import UnifiedFindingStore
 from .investigation_engine import InvestigationEngine
 from .investigation_models import InvestigationStore
 from .qa_task_store import QATaskStore
 from .registry import ProjectRegistry
+from .repositories.finding_repository import FindingRepository
+from .repositories.investigation_repository import InvestigationRepository
 from .scanner import ProjectScanner
 from .test_history import TestRunStore
+from .unified_models import UnifiedFinding
+from .verification_store import VerificationStore
 
 MAX_STATUS_WAIT_SECONDS = 300
 
@@ -46,6 +53,39 @@ def _get_task_status_with_wait(store: QATaskStore, task_id: str, wait_seconds: i
     return task.model_dump(mode="json")
 
 
+def _investigation_summary(row: dict) -> dict:
+    """Phase 6: shapes an investigations-table row (a plain dict from
+    InvestigationRepository - see that module) into the JSON-safe summary
+    list_investigations/get_investigation return. Deliberately excludes
+    graph_json/report_json (large, and report_json duplicates what
+    get_investigation's own "report"/"findings" keys already expose) -
+    list_investigations is meant to stay a lightweight index."""
+    return {
+        "investigation_id": row["investigation_id"],
+        "project_id": row["project_id"],
+        "status": row["status"],
+        "summary": row.get("summary"),
+        "previous_investigation_id": row.get("previous_investigation_id"),
+        "git_commit": row.get("git_commit"),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "started_at": row.get("started_at"),
+        "completed_at": row.get("completed_at"),
+        "duration": row.get("duration"),
+        "files_scanned": row.get("files_scanned"),
+        "findings_detected": row.get("findings_detected"),
+        "findings_after_deduplication": row.get("findings_after_deduplication"),
+        "findings_selected": row.get("findings_selected"),
+        "ai_investigated": row.get("ai_investigated"),
+        "reproduction_attempted": row.get("reproduction_attempted"),
+        "verified_bugs": row.get("verified_bugs"),
+        "not_reproduced": row.get("not_reproduced"),
+        "inconclusive": row.get("inconclusive"),
+        "verification_failed": row.get("verification_failed"),
+        "unavailable_components": json.loads(row["unavailable_components"]) if row.get("unavailable_components") else [],
+    }
+
+
 def create_server(
     registry: ProjectRegistry | None = None,
     test_run_store: TestRunStore | None = None,
@@ -54,6 +94,11 @@ def create_server(
     connector_store: ConnectorStore | None = None,
     qa_task_store: QATaskStore | None = None,
     bug_scan_task_store: QATaskStore | None = None,
+    finding_store: UnifiedFindingStore | None = None,
+    ai_investigation_store: AIInvestigationStore | None = None,
+    verification_store: VerificationStore | None = None,
+    investigation_repository: InvestigationRepository | None = None,
+    finding_repository: FindingRepository | None = None,
 ) -> MCPServer:
     """Build the MCP server and wire its tools to a ProjectRegistry and the
     stores each investigation layer needs.
@@ -73,6 +118,15 @@ def create_server(
     connector_store = connector_store if connector_store is not None else ConnectorStore()
     qa_task_store = qa_task_store if qa_task_store is not None else QATaskStore()
     bug_scan_task_store = bug_scan_task_store if bug_scan_task_store is not None else QATaskStore(id_prefix="bug-scan-task")
+    finding_store = finding_store if finding_store is not None else UnifiedFindingStore()
+    ai_investigation_store = ai_investigation_store if ai_investigation_store is not None else AIInvestigationStore()
+    verification_store = verification_store if verification_store is not None else VerificationStore()
+    # Phase 6: shared repositories - same instances the stores above and
+    # ProjectInvestigationOrchestrator use, so investigate_project's writes
+    # and list_investigations/get_investigation/get_finding_history's reads
+    # (and verify_fix's fix persistence) all see the same on-disk database.
+    investigation_repository = investigation_repository if investigation_repository is not None else InvestigationRepository()
+    finding_repository = finding_repository if finding_repository is not None else FindingRepository()
     engine = InvestigationEngine(registry, test_run_store, bug_investigation_store, investigation_store)
     scanner = ProjectScanner()
     mcp = MCPServer("mcp-project")
@@ -840,6 +894,356 @@ def create_server(
         if not 1 <= max_depth <= 6:
             raise ValueError("max_depth must be between 1 and 6")
         return engine.trace_evidence(investigation_id, entity_id, max_depth=max_depth)
+
+    # --- Phase 1: Real Static Analysis ---
+
+    @mcp.tool()
+    def run_static_analysis(project_id: str, timeout: int = static_analysis_service.DEFAULT_TIMEOUT_SECONDS) -> dict:
+        """Runs real static-analysis tools (currently ruff and bandit, if
+        installed on THIS server - not the client) against a registered
+        project's source tree and returns findings normalized into the
+        shared UnifiedFinding shape, deduplicated against each other.
+
+        Every finding is a lead from a real tool's rule set, not a
+        confirmed bug: status is POTENTIAL_ISSUE for every ruff finding,
+        and POTENTIAL_ISSUE/PROBABLE_BUG for bandit findings depending on
+        bandit's own confidence - never CONFIRMED_BUG, and
+        verification_status always stays NOT_VERIFIED (nothing here
+        re-executes any code). A tool that isn't installed reports
+        status="UNAVAILABLE" for itself under `analyzers` rather than
+        failing the whole call, and one analyzer erroring/timing out never
+        stops the others from running - see each entry's own `status` and
+        `errors`/`warnings`. Read-only: analyzes source text only, never
+        modifies the project, and never reads .env files or environment
+        variables as part of the scan. Every returned finding's finding_id
+        can be passed to investigate_finding() afterward for a deeper,
+        single-finding AI investigation."""
+        if not 1 <= timeout <= static_analysis_service.MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be between 1 and {static_analysis_service.MAX_TIMEOUT_SECONDS}")
+
+        project = registry.get(project_id)
+        result = static_analysis_service.run_static_analysis(Path(project.path), project.project_id, timeout=timeout)
+        finding_store.save_batch(project.project_id, [UnifiedFinding.model_validate(f) for f in result["findings"]])
+        return result
+
+    # --- Phase 2: AI Investigation (one finding at a time) ---
+
+    @mcp.tool()
+    def investigate_finding(
+        project_id: str,
+        finding_id: str,
+        model: str = llm_client.CHAT_MODEL,
+        provider: str = llm_client.CHAT_PROVIDER,
+    ) -> dict:
+        """Investigates ONE finding previously returned by
+        run_static_analysis (pass the exact same finding_id from that
+        tool's `findings` list - call run_static_analysis first if you
+        don't have one yet) using a real LLM call, via the same multi-
+        provider client (llm_client.py) start_bug_scan_task uses.
+
+        Gathers a BOUNDED amount of extra context for just this one
+        finding - a small source-code excerpt around its line
+        (file_reader.py), tests that might relate to its file
+        (bug_service.find_related_tests), and recent git commits touching
+        that file (bug_service.get_recent_code_changes) - never the whole
+        repository, and never re-runs anything.
+
+        Asks the LLM to judge whether this is a real bug (explicitly
+        considering false positives), give a root-cause explanation, and
+        separate FACTS (each backed by a real evidence_id actually shown
+        to it - see evidence_considered), HYPOTHESES (plausible but
+        unconfirmed), and UNKNOWNS (real gaps). A claimed fact citing
+        evidence that wasn't actually gathered is dropped, never trusted -
+        see `limitations` if any were.
+
+        Read-only and non-authoritative: does not modify the finding,
+        generate or apply a fix, or verify anything by execution - this is
+        a lead to review, not a confirmed verdict. provider/model follow
+        start_bug_scan_task's convention: 'ollama' for any Ollama-hosted
+        model (local or cloud-proxied), or 'openai'/'grok'/'groq' with a
+        real model name for that provider (requires the matching API key
+        env var). The result is remembered for this finding_id so
+        verify_finding() can use it afterward."""
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
+
+        project = registry.get(project_id)
+        finding = finding_store.get(project.project_id, finding_id)
+        result = ai_investigator.investigate(Path(project.path), project.project_id, finding, model=model, provider=provider)
+        ai_investigation_store.save(project.project_id, result)
+        return result.model_dump(mode="json")
+
+    # --- Phase 3: Bug Reproduction and Verification ---
+
+    @mcp.tool()
+    def verify_finding(
+        project_id: str,
+        finding_id: str,
+        model: str = llm_client.CHAT_MODEL,
+        provider: str = llm_client.CHAT_PROVIDER,
+        timeout: int = reproduction_engine.DEFAULT_EXECUTION_TIMEOUT_SECONDS,
+    ) -> dict:
+        """Attempts to REPRODUCE a finding's AI-hypothesized bug by real
+        execution, and returns whether it actually verified. Requires
+        investigate_finding() to have been called first for this exact
+        finding_id (raises if not).
+
+        Generates a small pytest reproduction test (via the same LLM
+        client as investigate_finding), rejects it outright if it contains
+        anything dangerous (subprocess/eval/exec/network access/env-var or
+        credential access/filesystem escape - see reproduction_safety.py;
+        untrusted generated code is NEVER executed to check it, only
+        statically parsed), then runs it for real - but ONLY inside a
+        throwaway, isolated COPY of the project, created fresh for this
+        call and deleted afterward (see `reproduction.workspace_id`/
+        `cleanup_status`). The registered project itself is never written
+        to; a SHA-256 hash of the target file is checked before and after
+        and surfaces as `reproduction.source_integrity_verified` - false
+        if anything unexpected happened.
+
+        AI CONFIDENCE ALONE IS NEVER TREATED AS VERIFICATION: the returned
+        `verification.status` (VERIFIED_BUG / NOT_REPRODUCED / INCONCLUSIVE
+        / VERIFICATION_FAILED) is decided from the ACTUAL exception type
+        and failure location the real test run produced, compared against
+        what the hypothesis predicted - a test that merely fails, or fails
+        with the wrong exception, or fails somewhere unrelated, is
+        explicitly NOT treated as VERIFIED_BUG. Up to 3 generation attempts
+        are made if a test comes back invalid or unsafe; no automatic
+        fixing, patching, or committing happens anywhere in this tool.
+        The result is remembered for this finding_id so verify_fix() can
+        require an actual VERIFIED_BUG before proposing a fix.
+        provider/model follow investigate_finding's convention."""
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
+        if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
+
+        project = registry.get(project_id)
+        finding = finding_store.get(project.project_id, finding_id)
+        ai_result = ai_investigation_store.get(project.project_id, finding_id)
+        reproduction, verification = reproduction_engine.BugReproductionEngine().verify(
+            Path(project.path), project.project_id, finding, ai_result, model=model, provider=provider, timeout=timeout
+        )
+        verification_store.save(project.project_id, reproduction, verification)
+        return {"reproduction": reproduction.model_dump(mode="json"), "verification": verification.model_dump(mode="json")}
+
+    # --- Phase 4: Project-Wide Bug Investigation Orchestrator ---
+
+    @mcp.tool()
+    def investigate_project(
+        project_id: str,
+        max_findings: int = project_investigation_orchestrator.MAX_FINDINGS,
+        model: str = llm_client.CHAT_MODEL,
+        provider: str = llm_client.CHAT_PROVIDER,
+        previous_investigation_id: str | None = None,
+    ) -> dict:
+        """Runs a FULL, end-to-end bug investigation across an entire
+        registered project in one call: static analysis (ruff/bandit),
+        the project's own existing tests, an LLM-based code-review scan,
+        deduplication, deterministic prioritization, then AI investigation
+        and real reproduction/verification for the findings that matter
+        most - all built entirely from the existing run_static_analysis/
+        investigate_finding/verify_finding pipeline, just orchestrated
+        across every finding in the project instead of one at a time.
+
+        max_findings is capped server-side at
+        project_investigation_orchestrator.MAX_FINDINGS regardless of what's
+        requested - a project can have far more findings than can safely be
+        AI-investigated or reproduced in one call, so a small, deterministic,
+        non-LLM-decided PRIORITY score (severity, confidence, security
+        category, test failures, recent git changes, corroboration across
+        pipelines) picks which findings consume that budget
+        (MAX_AI_INVESTIGATIONS / MAX_REPRODUCTIONS - both far smaller than
+        MAX_FINDINGS) and a deterministic policy (never the LLM) decides
+        whether a given finding is even worth investigating/reproducing at
+        all - see finding_prioritizer.py/investigation_policy.py.
+
+        Every subsystem (ruff, bandit, tests, git, the LLM) can be
+        unavailable independently without failing the whole call - see
+        `unavailable_components` and each finding's own result_category
+        (VERIFIED_BUG/NOT_REPRODUCED/INCONCLUSIVE/VERIFICATION_FAILED/
+        AI_ONLY/UNINVESTIGATED). AI confidence alone is NEVER
+        VERIFIED_BUG - only a finding that was actually reproduced by
+        real execution can reach that category (see verify_finding's own
+        docstring for why). Never modifies the registered project, never
+        applies a fix, never commits - identical safety guarantees to
+        run_static_analysis/investigate_finding/verify_finding, just
+        applied project-wide. Bounded by a hard overall time budget
+        (MAX_TOTAL_TIME_SECONDS); remaining work is skipped, not the
+        whole report, if that's reached.
+
+        Every call is persisted (Phase 6) under a stable "INV-<id>"
+        (returned as `investigation_id`) that survives a server restart -
+        see list_investigations/get_investigation/get_finding_history.
+        Pass a prior call's investigation_id as previous_investigation_id
+        to RE-investigate: findings whose file has not changed in Git
+        since that run reuse its stored AI investigation/verification
+        instead of re-running them; anything in a changed (or new) file is
+        always investigated fresh. Safety over performance: if Git history
+        is unavailable, the previous investigation can't be found, or the
+        comparison can't otherwise be trusted, this silently falls back to
+        a full investigation exactly as if previous_investigation_id had
+        been omitted (see `unavailable_components` for why, when that
+        happens)."""
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
+
+        project = registry.get(project_id)
+        orchestrator = project_investigation_orchestrator.ProjectInvestigationOrchestrator(
+            finding_store, ai_investigation_store, test_run_store, verification_store, investigation_repository, finding_repository
+        )
+        report = orchestrator.investigate(
+            Path(project.path), project.project_id, max_findings=max_findings, model=model, provider=provider,
+            previous_investigation_id=previous_investigation_id,
+        )
+        return report.model_dump(mode="json")
+
+    # --- Phase 5: AI Fix Generation + Safe Fix Verification ---
+
+    @mcp.tool()
+    def verify_fix(
+        project_id: str,
+        finding_id: str,
+        model: str = llm_client.CHAT_MODEL,
+        provider: str = llm_client.CHAT_PROVIDER,
+        timeout: int = fix_verification_engine.DEFAULT_TIMEOUT_SECONDS,
+    ) -> dict:
+        """Attempts to GENERATE and VERIFY a fix for a finding, and returns
+        whether it actually worked. Requires verify_finding() to have been
+        called first for this exact finding_id AND to have reached
+        VERIFIED_BUG (raises if no verification is stored; a stored
+        NOT_REPRODUCED/INCONCLUSIVE/VERIFICATION_FAILED result is reported
+        back as FIX_VERIFICATION_FAILED, never silently upgraded - AI
+        confidence is never treated as proof here any more than it is in
+        verify_finding itself).
+
+        Asks the LLM for a STRUCTURED fix only - a small set of exact
+        (file, line range, replacement text) changes, never a shell
+        command, script, or any other executable action; there is no code
+        path anywhere in this tool that could run one even if an LLM
+        response tried to smuggle one in (see fix_generator.py). The
+        proposal is then deterministically validated (no LLM) before
+        anything happens: project-relative paths only (absolute paths and
+        "../" traversal are rejected the same way security.py already
+        rejects them everywhere else), no .git/.env/credential/secret
+        files, the file must actually exist, its CURRENT content must
+        still match what the fix claims to be based on (checked twice -
+        once at validation, once again immediately before applying), and
+        hard caps on both the number of files touched and total patch
+        size.
+
+        If (and only if) validation passes, the fix is applied - but ONLY
+        inside a throwaway, isolated COPY of the project (the same
+        mechanism verify_finding's own reproduction workspace uses),
+        never the registered project itself. The SAME reproduction test
+        that originally proved the bug is re-run against the patched
+        copy; if it now passes, the project's EXISTING test suite is also
+        re-run there, to catch a fix that resolves the bug but breaks
+        something else. The workspace is always deleted afterward, and a
+        SHA-256 hash of the original file in the REAL project confirms
+        nothing there ever changed (`source_integrity_verified`).
+
+        Returns one of FIX_VERIFIED / FIX_FAILED (the bug still
+        reproduces) / REGRESSION_INTRODUCED (bug fixed, but another test
+        broke) / FIX_VALIDATION_FAILED (the proposal itself was rejected,
+        never applied) / FIX_VERIFICATION_FAILED (could not reach a clean
+        determination - e.g. no VERIFIED_BUG on record, generation
+        exhausted its attempt limit, or execution/timeout problems).
+        Never modifies the registered project, never applies a patch
+        outside the temporary workspace, never commits or pushes to Git -
+        no such capability exists anywhere in this tool."""
+        if provider not in (llm_client.PROVIDER_OLLAMA, llm_client.PROVIDER_OPENAI, llm_client.PROVIDER_GROK, llm_client.PROVIDER_GROQ):
+            raise ValueError(
+                f"provider must be '{llm_client.PROVIDER_OLLAMA}', '{llm_client.PROVIDER_OPENAI}', "
+                f"'{llm_client.PROVIDER_GROK}', or '{llm_client.PROVIDER_GROQ}', got '{provider}'"
+            )
+        if not 1 <= timeout <= test_service.MAX_TIMEOUT_SECONDS:
+            raise ValueError(f"timeout must be between 1 and {test_service.MAX_TIMEOUT_SECONDS}")
+
+        project = registry.get(project_id)
+        finding = finding_store.get(project.project_id, finding_id)
+        ai_result = ai_investigation_store.get(project.project_id, finding_id)
+        reproduction, verification = verification_store.get(project.project_id, finding_id)
+        result = fix_verification_engine.FixVerificationEngine().verify_fix(
+            Path(project.path), project.project_id, finding, ai_result, reproduction, verification, model=model, provider=provider, timeout=timeout
+        )
+        try:
+            finding_repository.save_fix_verification(project.project_id, finding_id, result)
+        except Exception:
+            pass  # Phase 6: persistence is best-effort here - a DB problem must not turn a real fix-verification result into a tool error
+        return result.model_dump(mode="json")
+
+    # --- Phase 6: Persistence + Investigation History ---
+
+    @mcp.tool()
+    def list_investigations(project_id: str, limit: int = 20) -> dict:
+        """Lists past investigate_project() runs for a project, most recent
+        first - this reads from SQLite (database.py), so it works even
+        after a full server restart, unlike everything else in this
+        server that only lives in memory. Each entry is a lightweight
+        summary (status/counts/timestamps/git commit); call
+        get_investigation(investigation_id) for the complete stored report
+        and every finding from that specific run. limit is clamped
+        server-side to [1, 500] regardless of what's requested (see
+        FindingRepository/InvestigationRepository's own clamping)."""
+        registry.get(project_id)  # raises if project_id is unknown - same validation every other project-scoped tool does
+        rows = investigation_repository.list_for_project(project_id, limit=limit)
+        return {"project_id": project_id, "investigations": [_investigation_summary(r) for r in rows]}
+
+    @mcp.tool()
+    def get_investigation(investigation_id: str) -> dict:
+        """Returns one persisted investigation by its "INV-<id>" (as
+        returned by investigate_project's own `investigation_id` field) -
+        the full stored report plus every finding recorded for that
+        specific run. Works after a server restart: reads only from
+        SQLite, never from any in-memory state. Raises ValueError if
+        investigation_id is unknown."""
+        row = investigation_repository.get(investigation_id)
+        if row is None:
+            raise ValueError(f"No investigation found with id '{investigation_id}'")
+        findings = finding_repository.list_findings_for_investigation(investigation_id)
+        return {
+            **_investigation_summary(row),
+            "report": json.loads(row["report_json"]) if row.get("report_json") else None,
+            "findings": [json.loads(f["finding_json"]) for f in findings],
+        }
+
+    @mcp.tool()
+    def get_finding_history(project_id: str, file: str | None = None, status: str | None = None, limit: int = 50) -> dict:
+        """Returns findings recorded for a project across ALL past
+        investigations (not just the most recent one) - e.g. "has this
+        file kept showing up across runs?" - without re-running anything.
+        Optionally filtered to one file and/or one FINDING_STATUSES value
+        (POTENTIAL_ISSUE/PROBABLE_BUG/CONFIRMED_BUG/NOT_A_BUG/UNCERTAIN).
+        Most recent first; limit is clamped server-side to [1, 500]."""
+        registry.get(project_id)
+        rows = finding_repository.get_finding_history(project_id, file=file, status=status, limit=limit)
+        return {
+            "project_id": project_id,
+            "findings": [
+                {
+                    "finding_id": r["finding_id"],
+                    "investigation_id": r["investigation_id"],
+                    "file": r["file"],
+                    "line": r["line"],
+                    "category": r["category"],
+                    "severity": r["severity"],
+                    "status": r["status"],
+                    "result_category": r["result_category"],
+                    "created_at": r["created_at"],
+                }
+                for r in rows
+            ],
+        }
 
     # --- Messaging Connectors (Slack / Teams) ---
 

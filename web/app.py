@@ -53,6 +53,7 @@ _background_tasks: set = set()
 async def lifespan(app: FastAPI):
     log_path = chat_bridge.configure_logging()
     print(f"Chat debug log: {log_path}")
+    print(f"Tool activity log: {chat_bridge.DEFAULT_ACTIVITY_LOG_PATH}")
     params = StdioServerParameters(
         command=PYTHON_EXE, args=["-m", "mcp_project.server"], cwd=PROJECT_ROOT, env=chat_bridge.mcp_server_env()
     )
@@ -135,6 +136,7 @@ async def status():
         "tool_count": _state.get("tool_count", 0),
         "model": chat_bridge.DEFAULT_MODEL,
         "log_path": str(chat_bridge.DEFAULT_LOG_PATH),
+        "activity_log_path": str(chat_bridge.DEFAULT_ACTIVITY_LOG_PATH),
     }
 
 

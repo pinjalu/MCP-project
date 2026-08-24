@@ -51,6 +51,26 @@ DEFAULT_PROVIDER = llm_client.CHAT_PROVIDER
 # hops still catches, just later.
 MAX_TOOL_HOPS = 20
 
+# Status-poll tools whose own docstring tells the model "if still running,
+# call me again" (get_bug_scan_task_status, get_qa_task_status). That's a
+# purely mechanical decision - there's nothing for the model to reason about
+# between "still running" and "check again" - so re-asking it via a full
+# ask_ollama round trip (sometimes 100s+ of real "thinking" time against a
+# slow cloud model, confirmed in logs/tool_activity.log against a 30-batch
+# bug scan) was pure waste, AND put every long-running scan at risk of
+# exhausting MAX_TOOL_HOPS on legitimate waiting alone, well before the scan
+# itself was anywhere near done. See _auto_repoll_status_tool: once one of
+# these tools comes back "running", the bridge just calls it again directly,
+# with no model request in between, until it reaches a terminal status.
+_STATUS_POLL_TOOL_NAMES = {"get_bug_scan_task_status", "get_qa_task_status"}
+
+# Safety valve for the auto-repoll loop above: if a task is STILL "running"
+# after an hour of continuous polling, hand control back to the model anyway
+# (which can tell the user it's taking unusually long) rather than polling
+# in an unbounded loop against a task that may simply never finish (crashed
+# without updating its own status, etc).
+MAX_AUTO_REPOLL_SECONDS = 3600
+
 _NO_OP_PROGRESS: Callable[[dict], None] = lambda event: None  # noqa: E731
 
 
@@ -98,14 +118,32 @@ MAX_LOG_FIELD_CHARS = 500  # keep entries scannable - this is a debug trail, not
 
 logger = logging.getLogger("mcp_project.chat_bridge")
 logger.setLevel(logging.INFO)
-   
 
-def configure_logging(log_path: Path = DEFAULT_LOG_PATH) -> Path:
-    """Attaches a file handler to this module's logger - call once at
+# --- activity logging: a second, plain-English file next to chat_bridge.log ---
+#
+# chat_bridge.log above is a debug trail (key=value fields, one line per hop/
+# tool call) - great for grepping, bad for "just tell me what happened" at a
+# glance. This is the human-readable counterpart: one line per question asked
+# and one line per tool actually used, in plain sentences, with the wall-clock
+# time it ran and how long it took - so someone can open the file and read it
+# top to bottom without decoding field names.
+DEFAULT_ACTIVITY_LOG_PATH = Path(__file__).resolve().parent.parent.parent / "logs" / "tool_activity.log"
+MAX_ACTIVITY_SUMMARY_CHARS = 160  # short on purpose - this file is meant to be skimmed, not grepped for data
+
+activity_logger = logging.getLogger("mcp_project.chat_bridge.activity")
+activity_logger.setLevel(logging.INFO)
+
+
+def configure_logging(log_path: Path = DEFAULT_LOG_PATH, activity_log_path: Path = DEFAULT_ACTIVITY_LOG_PATH) -> Path:
+    """Attaches a file handler to this module's logger(s) - call once at
     startup (web/app.py, scripts/chat_with_mcp.py). Idempotent: calling it
     again with the same path does not add a second handler, so re-running
     this in a test or a hot-reload doesn't duplicate every log line.
-    Returns the resolved path so the caller can tell the user where to look."""
+    Returns the resolved debug-log path (unchanged from before this function
+    also started configuring the activity log) so existing callers that do
+    `log_path = configure_logging()` keep working untouched; the activity
+    log's own path is available as DEFAULT_ACTIVITY_LOG_PATH for callers that
+    want to announce it too."""
     log_path = Path(log_path)
     log_path.parent.mkdir(parents=True, exist_ok=True)
     already_attached = any(
@@ -115,6 +153,18 @@ def configure_logging(log_path: Path = DEFAULT_LOG_PATH) -> Path:
         handler = logging.FileHandler(log_path, encoding="utf-8")
         handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s %(message)s"))
         logger.addHandler(handler)
+
+    activity_log_path = Path(activity_log_path)
+    activity_log_path.parent.mkdir(parents=True, exist_ok=True)
+    activity_already_attached = any(
+        isinstance(h, logging.FileHandler) and Path(h.baseFilename) == activity_log_path.resolve()
+        for h in activity_logger.handlers
+    )
+    if not activity_already_attached:
+        activity_handler = logging.FileHandler(activity_log_path, encoding="utf-8")
+        activity_handler.setFormatter(logging.Formatter("%(asctime)s  %(message)s"))
+        activity_logger.addHandler(activity_handler)
+
     return log_path
 
 
@@ -125,6 +175,15 @@ def _log_field(value) -> str:
     text = value if isinstance(value, str) else json.dumps(value, default=str)
     text = text.replace("\n", " ")
     return text if len(text) <= MAX_LOG_FIELD_CHARS else text[:MAX_LOG_FIELD_CHARS] + "...(truncated)"
+
+
+def _activity_summary(value) -> str:
+    """Same idea as _log_field but cut down to MAX_ACTIVITY_SUMMARY_CHARS -
+    the activity log is meant to be read as prose, not scanned for exact
+    values, so a short "shape of what happened" beats a full dump."""
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    text = text.replace("\n", " ").strip()
+    return text if len(text) <= MAX_ACTIVITY_SUMMARY_CHARS else text[:MAX_ACTIVITY_SUMMARY_CHARS] + "..."
 
 
 # A tool call's raw result gets fed back into `messages` for the model's
@@ -302,6 +361,50 @@ async def call_mcp_tool(session: ClientSession, name: str, arguments: dict) -> s
         return f"ERROR: tool call to '{name}' failed unexpectedly: {e}"
     text = "\n".join(block.text for block in result.content if hasattr(block, "text"))
     return f"ERROR: {text}" if result.is_error else text
+
+
+async def _auto_repoll_status_tool(
+    session: ClientSession,
+    name: str,
+    arguments: dict,
+    result_text: str,
+    tool_events: list[dict],
+    progress: Callable[[dict], None],
+) -> str:
+    """Called right after a _STATUS_POLL_TOOL_NAMES tool's first (model-
+    requested) call comes back OK. If its result says the task is still
+    "running", keeps calling that SAME tool again directly - no ask_ollama
+    round trip in between - until it reaches a terminal status or
+    MAX_AUTO_REPOLL_SECONDS elapses, then returns whatever the last call
+    returned. Every individual poll still gets recorded in tool_events and
+    forwarded to progress(), same as a model-requested call - only the
+    model's OWN conversation only ever sees the final result, since
+    intermediate "still running" polls give it nothing new to reason about."""
+    deadline = time.monotonic() + MAX_AUTO_REPOLL_SECONDS
+    while True:
+        try:
+            parsed = json.loads(result_text)
+        except (TypeError, ValueError):
+            parsed = None
+        if not (isinstance(parsed, dict) and parsed.get("status") == "running"):
+            return result_text
+        if time.monotonic() >= deadline:
+            return result_text
+
+        result_text = await call_mcp_tool(session, name, arguments)
+        status = "ERROR" if result_text.startswith("ERROR") else "OK"
+        logger.info(
+            "  TOOL name=%s status=%s args=%s result=%s (auto-repoll - no model request spent)",
+            name, status, _log_field(arguments), _log_field(result_text),
+        )
+        activity_logger.info(
+            '   -> checked again: "%s" - %s: %s',
+            name, "succeeded" if status == "OK" else "FAILED", _activity_summary(result_text),
+        )
+        tool_events.append({"name": name, "arguments": arguments, "result": result_text})
+        progress({"type": "tool_call", "name": name, "arguments": arguments, "result": result_text})
+        if status == "ERROR":
+            return result_text
 
 
 async def ask_ollama(
@@ -517,6 +620,15 @@ async def run_chat_turn(
         "TURN START model=%s tools_selected=%d tools_total=%d user_input=%s",
         model, len(selected_tools), len(ollama_tools), _log_field(user_input),
     )
+    activity_logger.info('You asked: "%s"', _activity_summary(user_input))
+
+    # (name, sorted-json-arguments) of the most recent tool call that
+    # errored, plus how many times in a row it's errored - lets us bail out
+    # the moment a model gets stuck repeating an identical broken call
+    # (e.g. a wrong argument name) instead of burning the full MAX_TOOL_HOPS
+    # budget re-asking a model that isn't going to self-correct.
+    last_failed_call = None
+    repeated_failures = 0
 
     for hop in range(1, MAX_TOOL_HOPS + 1):
         hop_start = time.monotonic()
@@ -533,6 +645,13 @@ async def run_chat_turn(
                 hop, MAX_TOOL_HOPS, len(tool_events), [e["name"] for e in tool_events], total_seconds, hop_seconds,
                 len(assistant_message.get("content", "") or ""),
             )
+            if tool_events:
+                activity_logger.info(
+                    "Replied after using %d tool(s) across %d request(s) to the model, %.2fs total.",
+                    len(tool_events), hop, total_seconds,
+                )
+            else:
+                activity_logger.info("Replied directly, no tool needed (1 request to the model, %.2fs).", total_seconds)
             return assistant_message.get("content", ""), tool_events
 
         logger.info("HOP %d/%d ask_ollama_seconds=%s tool_calls_returned=%d", hop, MAX_TOOL_HOPS, hop_seconds, len(tool_calls))
@@ -551,8 +670,18 @@ async def run_chat_turn(
                 "  TOOL name=%s status=%s seconds=%s args=%s result=%s",
                 name, status, tool_seconds, _log_field(arguments), _log_field(result_text),
             )
+            activity_logger.info(
+                '   -> used tool "%s" (took %.2fs) - %s: %s',
+                name, tool_seconds, "succeeded" if status == "OK" else "FAILED",
+                _activity_summary(result_text),
+            )
             tool_events.append({"name": name, "arguments": arguments, "result": result_text})
             progress({"type": "tool_call", "name": name, "arguments": arguments, "result": result_text})
+
+            if name in _STATUS_POLL_TOOL_NAMES and status == "OK":
+                result_text = await _auto_repoll_status_tool(session, name, arguments, result_text, tool_events, progress)
+                status = "ERROR" if result_text.startswith("ERROR") else "OK"
+
             tool_reply = {"role": "tool", "content": _truncate_tool_result_for_model(result_text), "name": name}
             if call.get("id"):
                 # OpenAI's API rejects a follow-up request unless every
@@ -562,9 +691,39 @@ async def run_chat_turn(
                 tool_reply["tool_call_id"] = call["id"]
             messages.append(tool_reply)
 
+            if status == "ERROR":
+                call_signature = (name, json.dumps(arguments, sort_keys=True, default=str))
+                if call_signature == last_failed_call:
+                    repeated_failures += 1
+                else:
+                    last_failed_call = call_signature
+                    repeated_failures = 1
+                if repeated_failures >= 2:
+                    total_seconds = round(time.monotonic() - turn_start, 2)
+                    logger.warning(
+                        "TURN STOPPED (repeated identical failing tool call) name=%s hops_used=%d/%d "
+                        "tools_called=%d total_seconds=%s",
+                        name, hop, MAX_TOOL_HOPS, len(tool_events), total_seconds,
+                    )
+                    activity_logger.info(
+                        'Stopped early: "%s" failed twice in a row with the same arguments (%.2fs total).',
+                        name, total_seconds,
+                    )
+                    return (
+                        f"I tried calling `{name}` with the same arguments twice and got the same error "
+                        f"both times, so I stopped instead of repeating it further:\n\n{result_text}"
+                    ), tool_events
+            else:
+                last_failed_call = None
+                repeated_failures = 0
+
     total_seconds = round(time.monotonic() - turn_start, 2)
     logger.warning(
         "TURN STOPPED (too many chained tool calls) hops_used=%d/%d tools_called=%d tool_sequence=%s total_seconds=%s",
         MAX_TOOL_HOPS, MAX_TOOL_HOPS, len(tool_events), [e["name"] for e in tool_events], total_seconds,
+    )
+    activity_logger.info(
+        "Stopped: hit the %d-request limit for this turn after using %d tool(s) (%.2fs total).",
+        MAX_TOOL_HOPS, len(tool_events), total_seconds,
     )
     return "(stopped after too many chained tool calls)", tool_events

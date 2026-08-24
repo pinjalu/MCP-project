@@ -1,3 +1,5 @@
+import threading
+
 import pytest
 
 from mcp_project import registry as registry_module
@@ -131,3 +133,88 @@ def test_register_git_url_reuses_clone_on_second_call(tmp_path, monkeypatch):
 
     with pytest.raises(ProjectRegistryError, match="already registered"):
         registry.register("https://github.com/octocat/Hello-World")
+
+
+# --- concurrency: ProjectRegistry is read/written from multiple threads in
+# practice (a background QA/bug-scan task thread calling registry.get()
+# while another request register_project()s/remove_project()s) - these
+# regression-test the threading.Lock added to guard every method. Before
+# that lock, register()'s duplicate-path check iterated self._projects.
+# values() with no protection against a concurrent insert/removal on
+# another thread, risking "RuntimeError: dictionary changed size during
+# iteration". These tests assert NO exception surfaces from any thread
+# under real concurrent load, which the lock guarantees deterministically.
+
+
+def test_concurrent_register_and_list_does_not_raise(tmp_path):
+    registry = ProjectRegistry()
+    dirs = []
+    for i in range(20):
+        d = tmp_path / f"proj-{i}"
+        d.mkdir()
+        dirs.append(d)
+
+    errors = []
+
+    def _register(d):
+        try:
+            registry.register(str(d))
+        except Exception as e:  # noqa: BLE001 - want to catch ANY unexpected error, not one specific type
+            errors.append(e)
+
+    def _list_repeatedly():
+        for _ in range(200):
+            try:
+                registry.list()
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+    threads = [threading.Thread(target=_register, args=(d,)) for d in dirs]
+    threads += [threading.Thread(target=_list_repeatedly) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert len(registry.list()) == 20
+
+
+def test_concurrent_register_remove_get_does_not_raise(tmp_path):
+    registry = ProjectRegistry()
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    shared_project = registry.register(str(shared_dir))
+
+    other_dirs = []
+    for i in range(20):
+        d = tmp_path / f"other-{i}"
+        d.mkdir()
+        other_dirs.append(d)
+
+    errors = []
+
+    def _churn(d):
+        try:
+            project = registry.register(str(d))
+            registry.get(project.project_id)
+            registry.remove(project.project_id)
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    def _read_shared():
+        for _ in range(200):
+            try:
+                registry.get(shared_project.project_id)
+            except Exception as e:  # noqa: BLE001
+                errors.append(e)
+
+    threads = [threading.Thread(target=_churn, args=(d,)) for d in other_dirs]
+    threads += [threading.Thread(target=_read_shared) for _ in range(5)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert errors == []
+    assert registry.get(shared_project.project_id) == shared_project

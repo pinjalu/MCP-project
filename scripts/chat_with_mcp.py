@@ -88,6 +88,7 @@ async def main() -> None:
 
     log_path = chat_bridge.configure_logging()
     print(f"Chat debug log: {log_path}")
+    print(f"Tool activity log: {chat_bridge.DEFAULT_ACTIVITY_LOG_PATH}")
 
     project_root = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
     python_exe = os.path.join(project_root, ".venv", "Scripts", "python.exe")
