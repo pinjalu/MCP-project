@@ -9,8 +9,15 @@ one, distinct tool that does (see static_analysis_service.py).
 Run (from the project root, with the venv active):
     .venv\\Scripts\\python.exe scripts/run_static_analysis.py <project_path>
 
-Example:
+    --json-only  Print ONLY the final run_static_analysis result, as a
+                 single JSON object - no progress sentences, no
+                 registration block. Use this when redirecting to a file
+                 (e.g. `> output.json`) so the file is valid JSON on its
+                 own, loadable with json.load() with no cleanup needed.
+
+Examples:
     .venv\\Scripts\\python.exe scripts/run_static_analysis.py C:\\Users\\Empiric\\BSA_chatbot
+    .venv\\Scripts\\python.exe scripts/run_static_analysis.py C:\\Users\\Empiric\\BSA_chatbot --json-only > output.json
 """
 
 import argparse
@@ -31,15 +38,21 @@ def call(mcp, name: str, arguments: dict) -> dict | list:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("project_path", help="Local folder to register and analyze")
+    parser.add_argument(
+        "--json-only", action="store_true",
+        help="Print only the final result as one JSON object (no progress text) - safe to redirect straight to a .json file",
+    )
     args = parser.parse_args()
 
     mcp = create_server()
 
-    print(f"Registering {args.project_path} ...")
+    if not args.json_only:
+        print(f"Registering {args.project_path} ...")
     project = call(mcp, "register_project", {"path": args.project_path})
-    print(json.dumps(project, indent=2))
+    if not args.json_only:
+        print(json.dumps(project, indent=2))
+        print("\nRunning static analysis (Ruff/Bandit, no LLM) ...")
 
-    print("\nRunning static analysis (Ruff/Bandit, no LLM) ...")
     result = call(mcp, "run_static_analysis", {"project_id": project["project_id"]})
     print(json.dumps(result, indent=2))
 

@@ -961,6 +961,13 @@ def create_server(
         evidence that wasn't actually gathered is dropped, never trusted -
         see `limitations` if any were.
 
+        If that first pass comes back UNCERTAIN (no verdict, or the model's
+        own confidence is low/unknown), this automatically escalates ONCE:
+        widens the context to the finding's full enclosing function plus
+        its real caller sites (via static AST analysis, never a guess) and
+        asks again. See `escalated` in the result to tell a one-pass
+        confident verdict from a two-pass escalated one.
+
         Read-only and non-authoritative: does not modify the finding,
         generate or apply a fix, or verify anything by execution - this is
         a lead to review, not a confirmed verdict. provider/model follow

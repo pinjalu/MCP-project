@@ -22,6 +22,17 @@ evidence that wasn't actually shown to the model is dropped, never
 trusted; a JSON object that won't parse degrades to an honest "could not
 determine" result, never a fabricated one.
 
+CONFIRMED / FALSE / UNCERTAIN, with one escalation on UNCERTAIN: a first
+pass runs on the bounded evidence _gather_evidence collects. If that comes
+back confident either way (is_likely_bug true or false, at "high"/"medium"
+confidence), that verdict stands. If it comes back UNCERTAIN (is_likely_bug
+null, or confidence "low"/"unknown"), _expand_evidence widens the context
+to the finding's FULL enclosing function plus its real caller sites
+(symbols.py's AST analysis - no new file-discovery capability, no guessing)
+and the LLM is asked again, ONCE. If expansion finds nothing new (no
+enclosing function, or no callers), there is no second call - a repeat
+prompt would just waste one. See AIInvestigationResult.escalated.
+
 Explicitly NOT this module's job (see the Phase 2 brief): no automatic
 fixes, no patch generation/application, no reproduction tests, no
 sandboxing, no verification of the LLM's conclusion, no persistence of
@@ -36,7 +47,7 @@ from pathlib import Path
 from pydantic import BaseModel, Field
 
 from mcp_project.bug_investigation import bug_service
-from mcp_project.code_investigation import file_reader
+from mcp_project.code_investigation import file_reader, symbols
 from mcp_project.core import llm_client
 from mcp_project.testing import test_discovery
 from mcp_project.bug_investigation.evidence import Evidence
@@ -51,6 +62,16 @@ MAX_SOURCE_LINES_AFTER = 15
 MAX_RELATED_TESTS = 5
 MAX_RECENT_COMMITS = 5
 MAX_CONTEXT_CHARS = 12_000
+
+# Escalation-only (_expand_evidence) - tighter than the primary excerpt
+# window since this is corroborating context for several call sites at
+# once, not the main thing the model is judging.
+MAX_CALLER_SITES = 3
+CALLER_CONTEXT_LINES = 5
+
+# A confidence/verdict combination this uncertain is not worth returning
+# as-is without first trying to widen the context once. See _is_uncertain.
+_UNCERTAIN_CONFIDENCES = {"low", "unknown"}
 
 _VALID_FALSE_POSITIVE_LIKELIHOODS = {"low", "medium", "high", "unknown"}
 _VALID_CONFIDENCES = set(FINDING_CONFIDENCE_LEVELS)
@@ -111,6 +132,8 @@ class AIInvestigationResult(BaseModel):
     model_used: str | None = None
     provider_used: str | None = None
     limitations: list[str] = Field(default_factory=list)
+    escalated: bool = False  # True if the first pass was UNCERTAIN and this reflects a second pass with expanded (function + callers) context
+    raw_response: str | None = None  # the model's exact, unparsed text for THIS pass - None only when the LLM call itself never returned (see limitations); lets a caller see why a parse failed instead of just "unknown"
 
 
 # --- the full pipeline ---
@@ -125,46 +148,99 @@ def investigate(
 ) -> AIInvestigationResult:
     investigation_id = f"ai-investigation-{finding.finding_id}"
     evidence, limitations = _gather_evidence(root, finding)
+
+    result, got_response = _run_llm_pass(investigation_id, project_id, finding, evidence, limitations, model, provider)
+    if not got_response or not _is_uncertain(result):
+        return result
+
+    expanded_evidence, expand_limitations = _expand_evidence(root, finding, evidence)
+    if expanded_evidence is evidence:
+        # Nothing new to show the model - a second, identical call would
+        # just repeat the same prompt, so the first (uncertain) verdict
+        # stands, with a note on why it wasn't escalated.
+        result.limitations = result.limitations + expand_limitations
+        return result
+
+    escalated, _ = _run_llm_pass(
+        investigation_id, project_id, finding, expanded_evidence, limitations + expand_limitations, model, provider
+    )
+    escalated.escalated = True
+    escalated.limitations = escalated.limitations + [
+        "Escalated: the initial pass was uncertain, so this reflects a second pass with expanded context "
+        "(the full enclosing function and its real caller sites)."
+    ]
+    return escalated
+
+
+def _is_uncertain(result: AIInvestigationResult) -> bool:
+    """CONFIRMED (is_likely_bug true) and FALSE (is_likely_bug false) both
+    stand as-is once the model commits to them at real confidence. Anything
+    else - no verdict at all, or a verdict the model itself flagged as
+    low-confidence/unknown - is UNCERTAIN and worth one escalation."""
+    return result.is_likely_bug is None or result.confidence in _UNCERTAIN_CONFIDENCES
+
+
+def _run_llm_pass(
+    investigation_id: str,
+    project_id: str,
+    finding: UnifiedFinding,
+    evidence: list[Evidence],
+    limitations: list[str],
+    model: str,
+    provider: str,
+) -> tuple[AIInvestigationResult, bool]:
+    """One LLM call over the given evidence. Returns (result, got_response) -
+    got_response is False only when the LLM call itself failed (no response
+    to parse at all), so investigate() can tell that apart from a
+    successful-but-uncertain verdict and avoid escalating into a second
+    doomed call."""
     evidence_by_id = {ev.id: ev for ev in evidence if ev.id}
 
     prompt = _build_prompt(finding, evidence)
     try:
         raw = llm_client.generate_text(prompt, model=model, provider=provider)
     except (ConnectionError, LookupError) as e:
-        return AIInvestigationResult(
-            investigation_id=investigation_id,
-            project_id=project_id,
-            finding_id=finding.finding_id,
-            unknowns=[
-                Unknown(
-                    question="Is this finding a real bug?",
-                    reason=str(e),
-                    impact="The AI investigation could not run - no LLM response was obtained.",
-                )
-            ],
-            evidence_considered=evidence,
-            model_used=model,
-            provider_used=provider,
-            limitations=limitations + [f"LLM call failed: {e}"],
+        return (
+            AIInvestigationResult(
+                investigation_id=investigation_id,
+                project_id=project_id,
+                finding_id=finding.finding_id,
+                unknowns=[
+                    Unknown(
+                        question="Is this finding a real bug?",
+                        reason=str(e),
+                        impact="The AI investigation could not run - no LLM response was obtained.",
+                    )
+                ],
+                evidence_considered=evidence,
+                model_used=model,
+                provider_used=provider,
+                limitations=limitations + [f"LLM call failed: {e}"],
+            ),
+            False,
         )
 
     parsed, parse_limitations = _parse_ai_response(raw, evidence_by_id, finding.finding_id, investigation_id)
 
-    return AIInvestigationResult(
-        investigation_id=investigation_id,
-        project_id=project_id,
-        finding_id=finding.finding_id,
-        is_likely_bug=parsed["is_likely_bug"],
-        false_positive_likelihood=parsed["false_positive_likelihood"],
-        root_cause=parsed["root_cause"],
-        confidence=parsed["confidence"],
-        facts=parsed["facts"],
-        hypotheses=parsed["hypotheses"],
-        unknowns=parsed["unknowns"],
-        evidence_considered=evidence,
-        model_used=model,
-        provider_used=provider,
-        limitations=limitations + parse_limitations,
+    return (
+        AIInvestigationResult(
+            investigation_id=investigation_id,
+            project_id=project_id,
+            finding_id=finding.finding_id,
+            is_likely_bug=parsed["is_likely_bug"],
+            false_positive_likelihood=parsed["false_positive_likelihood"],
+            root_cause=parsed["root_cause"],
+            confidence=parsed["confidence"],
+            facts=parsed["facts"],
+            hypotheses=parsed["hypotheses"],
+            unknowns=parsed["unknowns"],
+            evidence_considered=evidence,
+            model_used=model,
+            provider_used=provider,
+            limitations=limitations + parse_limitations,
+            raw_response=raw,
+        ),
+        True,
     )
 
 
@@ -247,9 +323,138 @@ def _read_source_excerpt(root: Path, file: str, line: int | None) -> tuple[dict 
         start_line = max(1, line - MAX_SOURCE_LINES_BEFORE)
         end_line = min(len(lines), line + MAX_SOURCE_LINES_AFTER)
 
+    return _format_excerpt(lines, start_line, end_line), None
+
+
+def _read_line_range(root: Path, file: str, start_line: int, end_line: int) -> tuple[dict | None, str | None]:
+    """Like _read_source_excerpt, but an EXACT range rather than a window
+    centered on one line - used by _expand_evidence to show a full function
+    body or a small band around a caller site, instead of a fixed offset
+    that might cut either in half."""
+    try:
+        result = file_reader.read_project_file(root, file)
+    except file_reader.FileAccessError as e:
+        return None, f"Could not read {file}: {e}"
+
+    lines = result["content"].splitlines()
+    if not lines:
+        return None, f"{file} is empty."
+
+    start_line = max(1, start_line)
+    end_line = min(len(lines), end_line)
+    if start_line > end_line:
+        return None, None
+
+    return _format_excerpt(lines, start_line, end_line), None
+
+
+def _format_excerpt(lines: list[str], start_line: int, end_line: int) -> dict:
     excerpt_lines = lines[start_line - 1 : end_line]
     text = "\n".join(f"{n}: {content}" for n, content in zip(range(start_line, end_line + 1), excerpt_lines))
-    return {"start_line": start_line, "end_line": end_line, "text": text}, None
+    return {"start_line": start_line, "end_line": end_line, "text": text}
+
+
+# --- context escalation (only reached when the first pass was UNCERTAIN) ---
+
+
+def _expand_evidence(root: Path, finding: UnifiedFinding, evidence: list[Evidence]) -> tuple[list[Evidence], list[str]]:
+    """Widens an uncertain investigation's context with the finding's full
+    enclosing function and its real caller sites - symbols.py's existing
+    AST analysis, not a new capability. Never a guess: if no enclosing
+    function can be identified, or it has no callers elsewhere in the
+    project, the ORIGINAL evidence list is returned UNCHANGED (same object,
+    checked by identity in investigate()) so a pointless second LLM call
+    can be skipped rather than just repeating the first prompt."""
+    limitations: list[str] = []
+    file, line = finding.location.file, finding.location.line
+    if not file or line is None:
+        return evidence, limitations
+
+    try:
+        enclosing = symbols.enclosing_definition(root, file, line)
+    except symbols.SymbolAnalysisError as e:
+        return evidence, [f"Could not analyze {file} for its enclosing function: {e}"]
+    if enclosing is None:
+        return evidence, ["No enclosing function/method could be identified for this finding - no wider context available to escalate with."]
+
+    already_shown = [
+        (ev.file, ev.metadata.get("start_line"), ev.metadata.get("end_line"))
+        for ev in evidence
+        if ev.type == "source_excerpt" and ev.metadata.get("start_line") is not None and ev.metadata.get("end_line") is not None
+    ]
+
+    def _already_covers(f: str, start: int, end: int) -> bool:
+        # True if [start, end] of file f is already fully covered by some
+        # excerpt the first pass already showed the model - e.g. a small
+        # function/file whose ±15-line initial window already included the
+        # whole thing. Checked against the ACTUAL (post-clamp) range of a
+        # freshly read excerpt, not the raw requested window - a caller
+        # near a short file's last line would otherwise look "new" purely
+        # because the unclamped window ran past end-of-file.
+        return any(shown_file == f and shown_start <= start and end <= shown_end for shown_file, shown_start, shown_end in already_shown)
+
+    additions: list[Evidence] = []
+    counter = len(evidence)
+
+    def _next_id() -> str:
+        nonlocal counter
+        counter += 1
+        return f"ev-{counter}"
+
+    full_excerpt, full_limitation = _read_line_range(root, file, enclosing["line"], enclosing["end_line"])
+    if full_limitation:
+        limitations.append(full_limitation)
+    if full_excerpt is not None and _already_covers(file, full_excerpt["start_line"], full_excerpt["end_line"]):
+        full_excerpt = None
+    if full_excerpt is not None:
+        additions.append(
+            Evidence(
+                id=_next_id(),
+                type="source_excerpt",
+                source="symbols",
+                description=f"Full body of {enclosing['type']} '{enclosing['name']}' (lines {full_excerpt['start_line']}-{full_excerpt['end_line']} of {file})",
+                file=file,
+                line=enclosing["line"],
+                metadata={"excerpt": full_excerpt["text"], "start_line": full_excerpt["start_line"], "end_line": full_excerpt["end_line"]},
+            )
+        )
+
+    try:
+        references = symbols.find_references(root, enclosing["name"])
+    except symbols.SymbolAnalysisError as e:
+        references = []
+        limitations.append(f"Could not search for callers of {enclosing['name']}: {e}")
+
+    # Exclude references that fall inside the definition itself (e.g. a
+    # recursive call, or another Name node on the def line/decorators).
+    callers = [r for r in references if not (r["file"] == file and enclosing["line"] <= r["line"] <= enclosing["end_line"])]
+    if not callers:
+        limitations.append(f"No callers of {enclosing['name']} were found elsewhere in the project - nothing to widen the context with there.")
+
+    for caller in callers[:MAX_CALLER_SITES]:
+        caller_excerpt, caller_limitation = _read_line_range(
+            root, caller["file"], caller["line"] - CALLER_CONTEXT_LINES, caller["line"] + CALLER_CONTEXT_LINES
+        )
+        if caller_limitation:
+            limitations.append(caller_limitation)
+        if caller_excerpt is not None and _already_covers(caller["file"], caller_excerpt["start_line"], caller_excerpt["end_line"]):
+            caller_excerpt = None
+        if caller_excerpt is not None:
+            additions.append(
+                Evidence(
+                    id=_next_id(),
+                    type="source_excerpt",
+                    source="symbols",
+                    description=f"Caller of {enclosing['name']} at {caller['file']}:{caller['line']} ({caller['text']})",
+                    file=caller["file"],
+                    line=caller["line"],
+                    metadata={"excerpt": caller_excerpt["text"], "start_line": caller_excerpt["start_line"], "end_line": caller_excerpt["end_line"]},
+                )
+            )
+
+    if not additions:
+        return evidence, limitations
+    return evidence + additions, limitations
 
 
 # --- prompt building ---
@@ -268,7 +473,14 @@ def _format_evidence(ev: Evidence) -> str:
 def _build_prompt(finding: UnifiedFinding, evidence: list[Evidence]) -> str:
     evidence_block = "\n".join(_format_evidence(ev) for ev in evidence) or "(none gathered)"
     source_items = [ev for ev in evidence if ev.type == "source_excerpt"]
-    source_block = source_items[0].metadata.get("excerpt", "") if source_items else "(no source excerpt available)"
+    # Normally just one (the finding's own excerpt); after _expand_evidence
+    # escalates, there can be several (full enclosing function, caller
+    # sites) - each gets its own labeled block so the model sees all of
+    # them, not just whichever was gathered first.
+    if source_items:
+        source_block = "\n\n".join(f"[{ev.id}] {ev.description}\n{ev.metadata.get('excerpt', '')}" for ev in source_items)
+    else:
+        source_block = "(no source excerpt available)"
 
     context = (
         "You are investigating ONE static-analysis/code-review finding to determine whether it is a "
@@ -278,7 +490,7 @@ def _build_prompt(finding: UnifiedFinding, evidence: list[Evidence]) -> str:
         f"category: {finding.category}\nseverity: {finding.severity}\n"
         f"location: {finding.location.file}:{finding.location.line}\n\n"
         f"EVIDENCE (cite by evidence_id)\n{evidence_block}\n\n"
-        f"SOURCE EXCERPT (line numbers are real file line numbers)\n{source_block}"
+        f"SOURCE EXCERPT(S) (line numbers are real file line numbers)\n{source_block}"
     )
     if len(context) > MAX_CONTEXT_CHARS:
         context = context[:MAX_CONTEXT_CHARS] + "\n... (truncated for length)"
@@ -393,7 +605,16 @@ def _empty_parsed() -> dict:
 
 def _try_parse_json_object(raw_text: str) -> dict | None:
     text = _strip_fences(raw_text)
-    for candidate in (text, _outer_object(text)):
+    candidates = [text, _outer_object(text)]
+    if not text.startswith("{"):
+        # Observed in practice (minimax-m3:cloud): the response is
+        # otherwise well-formed JSON but is missing its opening `{` (or
+        # `{"`) - a truncation artifact, not a content problem. Try
+        # reconstructing the two most likely truncation points rather than
+        # discarding an otherwise-good, fully-parseable response.
+        candidates.append("{" + text)
+        candidates.append('{"' + text)
+    for candidate in candidates:
         if candidate is None:
             continue
         try:

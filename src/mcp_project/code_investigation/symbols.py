@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 
 from mcp_project.code_investigation.scanner import IGNORED_DIR_NAMES
+from mcp_project.code_investigation.security import PathSecurityError, resolve_within_project
 
 
 class SymbolAnalysisError(Exception):
@@ -101,6 +102,63 @@ def find_references(root: Path, symbol: str) -> list[dict]:
                 matches.append({"file": file_rel, "line": node.lineno, "text": line_text})
 
     return sorted(matches, key=lambda m: (m["file"], m["line"]))
+
+
+def enclosing_definition(root: Path, file: str, line: int) -> dict | None:
+    """The innermost function/method definition whose body spans `line` in
+    `file`, or None if there isn't one (e.g. `line` sits at module level, the
+    path escapes `root`, or the file/line don't resolve to real Python
+    source).
+
+    Used by ai_investigator.py to widen an uncertain investigation's context
+    to "the whole enclosing function, plus its real callers" (via
+    find_references() on the returned name) rather than a fixed line window
+    that might cut a function in half.
+    """
+    if not root.exists() or not root.is_dir():
+        raise SymbolAnalysisError(f"Cannot analyze missing directory: {root}")
+
+    try:
+        target = resolve_within_project(root, file)
+    except PathSecurityError:
+        return None
+    if not target.is_file():
+        return None
+
+    parsed = _parse_file(target)
+    if parsed is None:
+        return None
+    tree, _source_lines = parsed
+    return _innermost_enclosing(tree, line)
+
+
+def _innermost_enclosing(tree: ast.AST, line: int) -> dict | None:
+    """Same depth-first walk as _find_definitions, but keeps whichever match
+    is found LAST (deepest) rather than every match - descending into a
+    child after recording its parent as a candidate means a nested function
+    containing `line` always overwrites its enclosing one."""
+    best: dict | None = None
+
+    def visit(node: ast.AST, enclosing_class: str | None) -> None:
+        nonlocal best
+        for child in ast.iter_child_nodes(node):
+            if isinstance(child, ast.ClassDef):
+                visit(child, enclosing_class=child.name)
+            elif isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                end_line = getattr(child, "end_lineno", None) or child.lineno
+                if child.lineno <= line <= end_line:
+                    best = {
+                        "name": child.name,
+                        "type": "method" if enclosing_class else "function",
+                        "line": child.lineno,
+                        "end_line": end_line,
+                    }
+                visit(child, enclosing_class=None)  # nested defs inside a function are not methods
+            else:
+                visit(child, enclosing_class=enclosing_class)
+
+    visit(tree, enclosing_class=None)
+    return best
 
 
 def _iter_python_files(root: Path):
