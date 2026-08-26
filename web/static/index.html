@@ -757,6 +757,19 @@ function formatArguments(args) {
     .join(', ');
 }
 
+// Mirrors chat_bridge.py's _STATUS_POLL_TOOL_NAMES - the only tools whose
+// "result" is a task-status JSON blob worth peeking into here.
+const STATUS_POLL_TOOL_NAMES = new Set(['get_bug_scan_task_status', 'get_qa_task_status']);
+
+function isStillRunningStatusPoll(event) {
+  if (!STATUS_POLL_TOOL_NAMES.has(event.name)) return false;
+  try {
+    return JSON.parse(event.result).status === 'running';
+  } catch (e) {
+    return false; // not JSON, or no status field - nothing to key off of
+  }
+}
+
 function formatResult(text) {
   try {
     return JSON.stringify(JSON.parse(text), null, 2);
@@ -880,11 +893,11 @@ function renderMarkdown(raw) {
   return html;
 }
 
-function addTyping() {
+function addTyping(label) {
   const row = document.createElement('div');
   row.className = 'row assistant';
   row.id = 'typing-row';
-  row.innerHTML = `<div class="typing">thinking<span class="dots"><span></span><span></span><span></span></span></div>`;
+  row.innerHTML = `<div class="typing">${escapeHtml(label)}<span class="dots"><span></span><span></span><span></span></span></div>`;
   thread.appendChild(row);
   scrollToBottom();
   return row;
@@ -896,9 +909,9 @@ function addTyping() {
 // shows for tool use instead of one static wait for the whole turn.
 let currentTypingRow = null;
 
-function showThinking() {
+function showThinking(label = 'thinking') {
   hideThinking();
-  currentTypingRow = addTyping();
+  currentTypingRow = addTyping(label);
 }
 
 function hideThinking() {
@@ -1015,6 +1028,15 @@ async function send() {
         } else if (event.type === 'tool_call') {
           hideThinking();
           addOneToolCall(event);
+          // A bug-scan/QA-task status check that comes back "running" gets
+          // auto-repolled server-side for up to 280s before the NEXT step
+          // shows up here (see chat_bridge._auto_repoll_status_tool) - with
+          // nothing shown in between, this looked identical to a hung page.
+          // Keep a visible indicator up across that gap instead of going
+          // silent between checks.
+          if (isStillRunningStatusPoll(event)) {
+            showThinking('still running, checking again');
+          }
         }
       }
 

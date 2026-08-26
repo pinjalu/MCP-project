@@ -33,8 +33,8 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 from pydantic import BaseModel
 
-from mcp_project import chat_bridge
-from mcp_project.qa_task_store import QATaskNotFoundError, QATaskStore
+from mcp_project.core import chat_bridge
+from mcp_project.testing.qa_task_store import QATaskNotFoundError, QATaskStore
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 PYTHON_EXE = os.path.join(PROJECT_ROOT, ".venv", "Scripts", "python.exe")
@@ -55,7 +55,7 @@ async def lifespan(app: FastAPI):
     print(f"Chat debug log: {log_path}")
     print(f"Tool activity log: {chat_bridge.DEFAULT_ACTIVITY_LOG_PATH}")
     params = StdioServerParameters(
-        command=PYTHON_EXE, args=["-m", "mcp_project.server"], cwd=PROJECT_ROOT, env=chat_bridge.mcp_server_env()
+        command=PYTHON_EXE, args=["-m", "mcp_project.core.server"], cwd=PROJECT_ROOT, env=chat_bridge.mcp_server_env()
     )
     async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:

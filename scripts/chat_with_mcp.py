@@ -41,7 +41,7 @@ if sys.platform == "win32":
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-from mcp_project import chat_bridge, llm_client
+from mcp_project.core import chat_bridge, llm_client
 
 MODEL = chat_bridge.DEFAULT_MODEL
 PROVIDER = chat_bridge.DEFAULT_PROVIDER
@@ -98,7 +98,7 @@ async def main() -> None:
             "Run this script from the project's own .venv, or edit python_exe below to point at your interpreter."
         )
     params = StdioServerParameters(
-        command=python_exe, args=["-m", "mcp_project.server"], cwd=project_root, env=chat_bridge.mcp_server_env()
+        command=python_exe, args=["-m", "mcp_project.core.server"], cwd=project_root, env=chat_bridge.mcp_server_env()
     )
 
     print(f"Connecting to the MCP server (provider: {PROVIDER}, model: {MODEL})...")
